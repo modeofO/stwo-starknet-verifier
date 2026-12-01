@@ -297,15 +297,54 @@ pub fn on_current_store(config: &Config) -> bool {
 
 /// A fresh send, end to end: prepare, prove and publish in one call,
 /// because the witness Prepare builds is never written down.
+///
+/// `allow_traceable` overrides the ticket guard (`guard`): the send goes out
+/// even when too few accounts could have paid for it, or its ticket is
+/// fresh, and the Prepare step's note says so.
 pub fn send_virtual(
     home: &Home,
     config: &Config,
     keys: &Keys,
     handle: &str,
     text: &str,
+    allow_traceable: bool,
     sink: &mut dyn FnMut(crate::pipeline::PipelineEvent),
 ) -> Result<SendState> {
-    crate::virtual_send::VirtualSender::new(home, config)?.send(keys, handle, text, sink)
+    let mut sender = crate::virtual_send::VirtualSender::new(home, config)?;
+    sender.allow_traceable = allow_traceable;
+    sender.send(keys, handle, text, sink)
+}
+
+/// What the ticket guard would say about a send made now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketOutlook {
+    pub exposure: crate::guard::Exposure,
+    pub policy: crate::guard::Policy,
+    /// Blocks until this profile's oldest usable ticket is old enough to
+    /// spend (0: now); `None` without a usable ticket.
+    pub ticket_ready_in: Option<u64>,
+}
+
+/// Runs the ticket guard's count (`guard`) at the block a send would be
+/// proven on. Reads every purchase and every send; names nothing of this
+/// profile's.
+pub fn ticket_outlook(home: &Home) -> Result<TicketOutlook> {
+    let config = home.load_config()?;
+    ensure!(is_current_store(&config.store), "{} is not the v4 pool — `zkmsg migrate-store` first", config.store);
+    let chain = Chain::new(&config.rpc_url, &config.account);
+    let head = chain.rpc("starknet_blockNumber", serde_json::json!([]))?.as_u64().context("starknet_blockNumber")?;
+    let base = crate::txpolicy::base_block(head);
+    let tree = TicketTree::fetch(&chain, &config.store, Some(base))?;
+    let policy = crate::guard::Policy::default();
+    let wallet = Wallet::load(home, &config.store)?;
+    let ticket_ready_in = wallet
+        .usable(&tree)?
+        .into_iter()
+        .filter_map(|i| tree.purchase(wallet.tickets[i].index?))
+        .map(|p| crate::guard::blocks_until_aged(p.block, base, policy.min_age_blocks))
+        .min();
+    let exposure = crate::guard::Ledger::fetch(&chain, &config.store, &tree)?.exposure();
+    Ok(TicketOutlook { exposure, policy, ticket_ready_in })
 }
 
 /// Resumes a saved send (only its Publish can be pending).
@@ -345,22 +384,69 @@ pub fn buy_tickets(home: &Home, n: usize) -> Result<TicketPurchase> {
         let out = chain.call(&config.store, "ticket_price", &[])?;
         u128::from_str_radix(out.first().context("ticket_price shape")?.trim_start_matches("0x"), 16)?
     };
-    let total = price_fri.checked_mul(n as u128).context("ticket total overflows")?;
-
     let mut wallet = Wallet::load(home, &config.store)?;
     let first = wallet.tickets.len();
-    let leaves = wallet.mint(n)?;
+    wallet.mint(n)?;
     // Bearer value: on disk before any transaction can make it real.
     wallet.save(home)?;
+    let slots: Vec<usize> = (first..first + n).collect();
+    submit_purchase(home, &config, &chain, wallet, &slots, price_fri)
+}
 
+/// Buys again the tickets a failed `buy_tickets` left behind: secrets minted
+/// and saved, but no transaction ever taken by a node (pending, no
+/// `buy_tx`). The same leaves go out, so nothing is minted twice. `None`
+/// when there is nothing of the kind — after settling, so a purchase that
+/// did land before a crash is not paid for again.
+pub fn rebuy_unsubmitted(home: &Home) -> Result<Option<TicketPurchase>> {
+    let config = home.load_config()?;
+    ensure!(is_current_store(&config.store), "{} is not the v4 pool — `zkmsg migrate-store` first", config.store);
+    let chain = Chain::new(&config.rpc_url, &config.account).with_role(crate::net::Role::Account);
+    let mut wallet = Wallet::load(home, &config.store)?;
+    let unsubmitted = |w: &Wallet| -> Vec<usize> {
+        (0..w.tickets.len())
+            .filter(|&i| w.tickets[i].state == TicketState::Pending && w.tickets[i].buy_tx.is_none())
+            .collect()
+    };
+    if unsubmitted(&wallet).is_empty() {
+        return Ok(None);
+    }
+    if wallet.settle(&TicketTree::fetch(&chain, &config.store, None)?)? > 0 {
+        wallet.save(home)?;
+    }
+    let slots = unsubmitted(&wallet);
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    ensure!(slots.len() <= crate::txpolicy::MAX_TICKETS_PER_PURCHASE, "too many unsubmitted tickets to buy at once");
+    let price_fri = {
+        let out = chain.call(&config.store, "ticket_price", &[])?;
+        u128::from_str_radix(out.first().context("ticket_price shape")?.trim_start_matches("0x"), 16)?
+    };
+    submit_purchase(home, &config, &chain, wallet, &slots, price_fri).map(Some)
+}
+
+/// ONE `[approve, buy_tickets(leaves)]` transaction for the wallet's tickets
+/// at `slots`, then the settle against the chain.
+fn submit_purchase(
+    home: &Home,
+    config: &Config,
+    chain: &Chain,
+    mut wallet: Wallet,
+    slots: &[usize],
+    price_fri: u128,
+) -> Result<TicketPurchase> {
+    let n = slots.len();
+    let total = price_fri.checked_mul(n as u128).context("ticket total overflows")?;
+    let leaves = slots.iter().map(|&i| wallet.tickets[i].leaf()).collect::<Result<Vec<_>>>()?;
     let pool = Felt::from_hex(&config.store)?;
     let approve = crate::invoke_v3::Call::new(Felt::from_hex(STRK_TOKEN)?, "approve", vec![pool, Felt::from(total), Felt::ZERO]);
     let mut leaves_calldata = vec![Felt::from(n as u64)];
     leaves_calldata.extend_from_slice(&leaves);
     let buy = crate::invoke_v3::Call::new(pool, "buy_tickets", leaves_calldata);
-    let buy_tx = crate::account_tx::send(&chain, &config.account, &[approve, buy], crate::txpolicy::TxKind::BuyTickets)?;
-    for t in &mut wallet.tickets[first..] {
-        t.buy_tx = Some(buy_tx.clone());
+    let buy_tx = crate::account_tx::send(chain, &config.account, &[approve, buy], crate::txpolicy::TxKind::BuyTickets)?;
+    for &i in slots {
+        wallet.tickets[i].buy_tx = Some(buy_tx.clone());
     }
     wallet.save(home)?;
 
@@ -368,9 +454,9 @@ pub fn buy_tickets(home: &Home, n: usize) -> Result<TicketPurchase> {
     // index can trail it by a few seconds: retry until the new tickets show,
     // so a `send` straight after a purchase finds them settled.
     for attempt in 0..BUY_SETTLE_TRIES {
-        let tree = TicketTree::fetch(&chain, &config.store, None)?;
+        let tree = TicketTree::fetch(chain, &config.store, None)?;
         wallet.settle(&tree)?;
-        if wallet.tickets[first..].iter().all(|t| t.state != TicketState::Pending) {
+        if slots.iter().all(|&i| wallet.tickets[i].state != TicketState::Pending) {
             break;
         }
         if attempt + 1 < BUY_SETTLE_TRIES {

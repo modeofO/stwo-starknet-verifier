@@ -7,17 +7,18 @@
     ],
     "epoch_blocks": 5000,
     "fee_policy": {
-      "max_fee": "3000000000000000000",
+      "max_fee": "12000000000000000000",
       "max_tip": "1000000000",
       "min_l2_gas": 100000000
     },
     "max_epoch_lag": 1,
-    "pool": "0x07ba165780beacf1e4dd8fae2cbeb3873afdd0e3b806fb60fb1563fc2860e9eb",
-    "pool_deploy_block": 16258239,
+    "pool": "0x031592e6dc4907bfc0cc748885b413f09ceaaaffa926b624282acd25d4fcf6f7",
+    "pool_deploy_block": 18959071,
     "prover": "0x0496b7e39ea515c48e8f37dd588ed1ff16c86b3ff7619c6a30ae7b473f902973",
     "quota": 10,
+    "retired_pool_2026_11": "0x07ba165780beacf1e4dd8fae2cbeb3873afdd0e3b806fb60fb1563fc2860e9eb",
     "retired_unpadded_pool": "0x050f98ee98a0c1a583529c115f394ad79d18686ff66dc1ee25ba0f7bc53669b9",
-    "ticket_price": "3000000000000000000",
+    "ticket_price": "12000000000000000000",
     "virtual_sender": "0x01e9fefc5d5848690330af81644736e90cc1e7192357d06fe40080da2ddd94a4"
   },
   "domains": {

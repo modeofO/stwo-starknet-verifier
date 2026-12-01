@@ -117,7 +117,7 @@ pub fn spawn_virtual_send(
         let result = (|| {
             let config = home.load_config()?;
             let keys = home.load_keys()?;
-            app::send_virtual(&home, &config, &keys, &handle, &text, &mut sink).map(|_| ())
+            app::send_virtual(&home, &config, &keys, &handle, &text, false, &mut sink).map(|_| ())
         })();
         let _ = tx.send(WorkerMsg::Done(result.map_err(|e| format!("{e:#}"))));
         ctx.request_repaint();

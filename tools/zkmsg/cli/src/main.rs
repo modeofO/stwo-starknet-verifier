@@ -76,16 +76,35 @@ enum Command {
     /// Prove + publish a private message: one transaction, published and
     /// paid by the pool, spending one of your tickets. Your account is not
     /// involved.
-    Send { handle: String, text: String },
-    /// Buy single-send tickets (3 STRK each, at most 8 per purchase) from
+    ///
+    /// Refused while it would be traceable to your ticket purchase: fewer
+    /// than 3 accounts could have paid for it on the public record, or your
+    /// ticket is under one epoch (5,000 blocks) old. `zkmsg tickets` shows
+    /// where you stand.
+    Send {
+        handle: String,
+        text: String,
+        /// Send even when the ticket guard refuses. The purchase that paid
+        /// for this send can then be told from the chain.
+        #[arg(long)]
+        allow_traceable: bool,
+    },
+    /// Buy single-send tickets (12 STRK each, at most 8 per purchase) from
     /// the profile's account, in one transaction.
     /// The secrets are saved to tickets.json (0600) before anything is sent.
     BuyTickets {
         #[arg(default_value_t = 1)]
         count: usize,
     },
-    /// The ticket wallet: unspent / reserved / spent / pending tickets.
+    /// The ticket wallet (unspent / reserved / spent / pending) and what
+    /// the ticket guard would say about a send made now.
     Tickets,
+    /// Decoys: ordinary-looking members that buy tickets and never spend
+    /// them, so more accounts could have paid for every real send.
+    Decoy {
+        #[command(subcommand)]
+        action: DecoyCommand,
+    },
     /// Resume an interrupted send (its proof is saved; Publish is retried).
     Resume { id: String },
     /// Scan MessageSent events and decrypt the ones addressed to you.
@@ -115,9 +134,10 @@ enum Command {
     /// Change the app PIN (asks the current one first; that attempt counts).
     ChangePin,
     /// Route all traffic through Tor (embedded), or not: `on`, `off`, or
-    /// `status`. Applies to every profile on this machine.
+    /// `status`. Applies to every profile on this machine. `check` connects
+    /// to Tor and times a request to each endpoint on each kind of circuit.
     Tor {
-        #[arg(value_parser = ["on", "off", "status"])]
+        #[arg(value_parser = ["on", "off", "status", "check"])]
         action: String,
     },
     DeleteProfile {
@@ -139,6 +159,33 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum DecoyCommand {
+    /// Create a decoy: a fresh account that waits for a deposit, then
+    /// deploys, registers a first-name handle, buys its tickets and is wiped
+    /// from this machine. You pay for all of it; the tickets are never spent.
+    New {
+        /// Tickets the decoy buys (12 STRK each, never spent).
+        #[arg(long, default_value_t = 1)]
+        tickets: usize,
+        /// Fund it by a transfer from this sncast account instead of waiting
+        /// for an outside deposit. This LINKS the decoy to that account on
+        /// chain, which defeats it against anyone following the money.
+        #[arg(long)]
+        fund_from: Option<String>,
+        /// Register this handle instead of a random first name.
+        #[arg(long)]
+        handle: Option<String>,
+        /// Keep the decoy's profile on this machine instead of wiping it.
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Continue a decoy that was waiting for its deposit (or was interrupted).
+    Resume { name: String },
+    /// Decoys still on this machine (waiting, interrupted or kept).
+    List,
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let root = zkmsg_core::profiles::profile_root(&cli.home_dir());
@@ -146,6 +193,9 @@ fn main() -> Result<()> {
         return cmd_panic_wipe(&root);
     }
     if let Command::Tor { action } = &cli.command {
+        if action == "check" {
+            return cmd_tor_check(&root);
+        }
         return cmd_tor(&root, action);
     }
     gate(&root)?;
@@ -153,6 +203,9 @@ fn main() -> Result<()> {
     let _tor = start_network(&root, &cli)?;
     if let Command::ChangePin = &cli.command {
         return cmd_change_pin(&root);
+    }
+    if let Command::Decoy { action } = &cli.command {
+        return cmd_decoy(&root, action);
     }
     if let Command::MigrateStore { profile: Some(name), account } = &cli.command {
         let dir = cli.home_dir().join(format!("{}{name}", zkmsg_core::profiles::PROFILE_PREFIX));
@@ -182,14 +235,18 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Init { account, store } => cmd_init(&home, account, store),
         Command::Register { handle } => cmd_register(&home, &handle),
-        Command::Send { handle, text } => cmd_send(&home, &handle, &text),
+        Command::Send { handle, text, allow_traceable } => cmd_send(&home, &handle, &text, allow_traceable),
         Command::Resume { id } => cmd_resume(&home, &id),
         Command::BuyTickets { count } => cmd_buy_tickets(&home, count),
         Command::Tickets => cmd_tickets(&home),
         Command::Inbox => cmd_inbox(&home),
         Command::Status => cmd_status(&home),
         Command::MigrateStore { account, .. } => cmd_migrate_store(&home, account.as_deref()),
-        Command::DeleteProfile { .. } | Command::PanicWipe | Command::ChangePin | Command::Tor { .. } => {
+        Command::DeleteProfile { .. }
+        | Command::PanicWipe
+        | Command::ChangePin
+        | Command::Tor { .. }
+        | Command::Decoy { .. } => {
             unreachable!("handled before the home resolves")
         }
     }
@@ -356,9 +413,50 @@ fn start_network(root: &std::path::Path, cli: &Cli) -> Result<Option<zkmsg_tor::
     eprintln!("connecting to Tor…");
     let tor = zkmsg_tor::Tor::start(&root.join(net::TOR_DIR))?;
     tor.wait_ready(std::time::Duration::from_secs(120))?;
-    net::use_tor(|role| tor.proxy_url(role.name()))?;
+    {
+        let rotate = tor.rotator();
+        net::use_tor(|role| tor.proxy_url(role.name()), move |role| rotate(role.name()))?;
+    }
     eprintln!("Tor ready");
     Ok(Some(tor))
+}
+
+/// Connects to Tor and asks each endpoint for the head block, three times
+/// per role: shows whether an endpoint answers Tor exits at all, and how
+/// slowly.
+fn cmd_tor_check(root: &std::path::Path) -> Result<()> {
+    use zkmsg_core::config::{SEPOLIA_PROVER_RPC, SEPOLIA_RPC_DEFAULT};
+    use zkmsg_core::net::{self, Role};
+    eprintln!("connecting to Tor…");
+    let started = std::time::Instant::now();
+    let tor = zkmsg_tor::Tor::start(&root.join(net::TOR_DIR))?;
+    tor.wait_ready(std::time::Duration::from_secs(180))?;
+    {
+        let rotate = tor.rotator();
+        net::use_tor(|role| tor.proxy_url(role.name()), move |role| rotate(role.name()))?;
+    }
+    println!("Tor ready in {:.1} s", started.elapsed().as_secs_f64());
+    let mut failures = 0;
+    for (role, url) in [
+        (Role::Read, SEPOLIA_RPC_DEFAULT),
+        (Role::Account, SEPOLIA_RPC_DEFAULT),
+        (Role::Prove, SEPOLIA_PROVER_RPC),
+        (Role::Publish, SEPOLIA_PROVER_RPC),
+    ] {
+        let chain = Chain::new(url, "").with_role(role);
+        for attempt in 1..=3 {
+            let t = std::time::Instant::now();
+            match chain.rpc("starknet_blockNumber", serde_json::json!([])) {
+                Ok(head) => println!("{:<8} {url}  #{attempt}: block {head} in {:.1} s", role.name(), t.elapsed().as_secs_f64()),
+                Err(e) => {
+                    failures += 1;
+                    println!("{:<8} {url}  #{attempt}: FAILED after {:.1} s: {e:#}", role.name(), t.elapsed().as_secs_f64());
+                }
+            }
+        }
+    }
+    ensure!(failures == 0, "{failures} request(s) failed through Tor");
+    Ok(())
 }
 
 fn cmd_tor(root: &std::path::Path, action: &str) -> Result<()> {
@@ -459,7 +557,62 @@ fn cmd_register(home: &Home, handle: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_send(home: &Home, handle: &str, text: &str) -> Result<()> {
+fn cmd_decoy(root: &std::path::Path, action: &DecoyCommand) -> Result<()> {
+    use zkmsg_core::decoy::{self, DecoyOptions, DecoyOutcome};
+    let rpc = zkmsg_core::config::SEPOLIA_RPC_DEFAULT;
+    let mut sink = |line: String| println!("[decoy] {line}");
+    let outcome = match action {
+        DecoyCommand::List => {
+            let names = decoy::list(root);
+            if names.is_empty() {
+                println!("no decoys on this machine (a finished decoy is wiped)");
+            }
+            for name in names {
+                println!("{name}  (`zkmsg decoy resume {name}` continues it)");
+            }
+            return Ok(());
+        }
+        DecoyCommand::New { tickets, fund_from, handle, keep } => {
+            if let Some(account) = fund_from {
+                println!(
+                    "NOTE: funding from '{account}' links the decoy to that account on chain — \
+                     anyone following the transfer counts the two as one"
+                );
+            }
+            let opts = DecoyOptions { tickets: *tickets, fund_from: fund_from.clone(), handle: handle.clone(), keep: *keep };
+            decoy::create(root, rpc, &repo_root(), &opts, &mut sink)?
+        }
+        DecoyCommand::Resume { name } => decoy::resume(root, name, rpc, &repo_root(), &mut sink)?,
+    };
+    match outcome {
+        DecoyOutcome::AwaitingDeposit { name, address, target_strk, balance_fri } => {
+            println!("decoy '{name}' is waiting for its deposit");
+            println!("  address : {address}");
+            println!("  needs   : {target_strk} STRK (holds {:.2})", balance_fri as f64 / 1e18);
+            println!("  fund it from OUTSIDE your own accounts (on Sepolia: the faucet), then");
+            println!("  zkmsg decoy resume {name}");
+        }
+        DecoyOutcome::Done(r) => {
+            println!(
+                "decoy done: '{}' registered from {}, {} ticket(s) bought and never to be spent",
+                r.handle,
+                r.address.as_deref().unwrap_or("?"),
+                r.tickets
+            );
+            if r.wiped {
+                println!(
+                    "its profile is wiped from this machine{}",
+                    if r.account_key_removed { ", account key included" } else { " (its account key was not in sncast's accounts file)" }
+                );
+            } else {
+                println!("its profile is kept as '{}' (--keep)", r.name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_send(home: &Home, handle: &str, text: &str, allow_traceable: bool) -> Result<()> {
     let config = home.load_config()?;
     let keys = home.load_keys()?;
     ensure!(!config.store.is_empty(), "no store address in config.json");
@@ -470,7 +623,7 @@ fn cmd_send(home: &Home, handle: &str, text: &str) -> Result<()> {
     );
     keys.leaf_index.context("not registered — run `zkmsg register`")?;
     // The ticket and the pool's fee policy are checked inside, before proving.
-    let state = app::send_virtual(home, &config, &keys, handle, text, &mut sink())?;
+    let state = app::send_virtual(home, &config, &keys, handle, text, allow_traceable, &mut sink())?;
     println!("send '{}' -> {handle} published by the pool", state.id);
     Ok(())
 }
@@ -490,6 +643,20 @@ fn cmd_buy_tickets(home: &Home, count: usize) -> Result<()> {
 
 fn cmd_tickets(home: &Home) -> Result<()> {
     println!("tickets  : {}", tickets_line(&app::sync_tickets(home)?));
+    match app::ticket_outlook(home) {
+        Ok(o) => {
+            println!("guard    : {}", o.exposure.summary(&o.policy));
+            match o.ticket_ready_in {
+                Some(0) => println!("           your oldest ticket is old enough to spend"),
+                Some(blocks) => println!(
+                    "           your oldest ticket is old enough in {blocks} blocks (about {})",
+                    zkmsg_core::txpolicy::wait_label(blocks)
+                ),
+                None => {}
+            }
+        }
+        Err(e) => println!("guard    : not checked ({e:#})"),
+    }
     Ok(())
 }
 
@@ -516,6 +683,7 @@ fn sink() -> impl FnMut(zkmsg_core::pipeline::PipelineEvent) {
     use zkmsg_core::pipeline::PipelineEvent as E;
     move |event| match event {
         E::StepStarted { index, total, kind } => println!("[send] step {}/{total}: {kind:?}", index + 1),
+        E::StepCompleted { kind, note: Some(note), .. } => println!("[send] {kind:?} done — {note}"),
         E::StepCompleted { kind, .. } => println!("[send] {kind:?} done"),
         E::Checkpointed { id } => println!("[send] proof saved — resumable as `zkmsg resume {id}`"),
         E::TxSubmitted { tx_hash, .. } => println!("[send] submitted {tx_hash}"),

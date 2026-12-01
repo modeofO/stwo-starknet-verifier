@@ -57,17 +57,43 @@ pub struct Chain {
     /// Which traffic this is (`net`): with Tor on, each role has its own
     /// circuits. Reads unless said otherwise.
     role: crate::net::Role,
+    /// Transactions already read (`transaction`): they never change, and
+    /// the ticket guard reads the same ones twice in a send.
+    tx_cache: std::sync::Mutex<std::collections::HashMap<String, (Felt, Vec<Felt>)>>,
+    /// `Some`: event queries are remembered (`with_event_cache`).
+    event_cache: Option<std::sync::Mutex<std::collections::HashMap<(String, String, u64), EventCache>>>,
+}
+
+/// One event query's answer so far: every event from its `from_block`
+/// through `covered`.
+struct EventCache {
+    records: Vec<EventRecord>,
+    covered: u64,
 }
 
 impl Chain {
     pub fn new(rpc_url: &str, account: &str) -> Self {
-        Self { rpc_url: rpc_url.into(), account: account.into(), transport: None, role: crate::net::Role::Read }
+        Self { rpc_url: rpc_url.into(), account: account.into(), transport: None, role: crate::net::Role::Read, tx_cache: Default::default(), event_cache: None }
     }
 
     /// The same chain, its traffic counted as `role` (`net`).
     pub fn with_role(mut self, role: crate::net::Role) -> Self {
         self.role = role;
         self
+    }
+
+    /// The same chain, remembering its event queries: events never change,
+    /// so a query up to block n is asked once, and a later one (to a higher
+    /// block, or to the latest) only asks for the blocks after it. A node
+    /// that pages a long block range in dozens of requests (zan: ~32 for
+    /// the pool's history) then answers a send's repeats in one.
+    pub fn with_event_cache(mut self) -> Self {
+        self.event_cache = Some(Default::default());
+        self
+    }
+
+    pub fn caches_events(&self) -> bool {
+        self.event_cache.is_some()
     }
 
     /// A chain whose raw RPC goes to `transport` instead of the network.
@@ -80,6 +106,7 @@ impl Chain {
     fn sncast(&self, args: &[String]) -> Result<Value> {
         let mut cmd = Command::new("sncast");
         cmd.arg("--json").arg("--account").arg(&self.account);
+        accounts_file_args(&mut cmd);
         cmd.args(args);
         cmd.arg("--url").arg(&self.rpc_url);
         crate::net::proxy_command(&mut cmd, self.role);
@@ -118,7 +145,9 @@ impl Chain {
 
     fn sncast_account(args: &[&str], url: &str) -> Result<Value> {
         let mut cmd = Command::new("sncast");
-        cmd.arg("--json").arg("account").args(args).arg("--url").arg(url);
+        cmd.arg("--json");
+        accounts_file_args(&mut cmd);
+        cmd.arg("account").args(args).arg("--url").arg(url);
         // Account create and deploy: the new account's own traffic.
         crate::net::proxy_command(&mut cmd, crate::net::Role::Account);
         let out = cmd.output().context("running sncast account")?;
@@ -189,12 +218,42 @@ impl Chain {
             return transport(method, &params);
         }
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        let reply: Value = crate::net::agent(self.role)
-            .post(&self.rpc_url)
-            .set("Content-Type", "application/json")
-            .send_json(body)
-            .with_context(|| format!("rpc {method}"))?
-            .into_json()?;
+        // A read that fails in transit (a dropped stream, a timeout, an exit
+        // the server refuses) is asked again, through Tor on a fresh circuit.
+        // A submission never is: its caller decides what a lost answer means.
+        let attempts = if is_submission(method) { 1 } else { READ_ATTEMPTS };
+        let mut attempt = 1;
+        // `ZKMSG_TRACE_RPC=1`: one stderr line per request — method, role,
+        // seconds — and never its parameters.
+        let trace = std::env::var_os("ZKMSG_TRACE_RPC").is_some();
+        let reply: Value = loop {
+            let started = Instant::now();
+            let sent = crate::net::agent(self.role)
+                .post(&self.rpc_url)
+                .set("Content-Type", "application/json")
+                .send_json(body.clone());
+            let failure = match sent {
+                Ok(response) => match response.into_json() {
+                    Ok(reply) => {
+                        if trace {
+                            eprintln!("[rpc] {method} {:?} {:.1}s", self.role, started.elapsed().as_secs_f64());
+                        }
+                        break reply;
+                    }
+                    Err(e) => anyhow::Error::from(e),
+                },
+                Err(e @ ureq::Error::Transport(_)) => anyhow::Error::from(e),
+                Err(e) => return Err(e).with_context(|| format!("rpc {method}")),
+            };
+            if trace {
+                eprintln!("[rpc] {method} {:?} FAILED after {:.1}s: {failure:#}", self.role, started.elapsed().as_secs_f64());
+            }
+            if attempt >= attempts {
+                return Err(failure).with_context(|| format!("rpc {method} ({attempt} attempt(s))"));
+            }
+            attempt += 1;
+            crate::net::new_circuit(self.role);
+        };
         if let Some(err) = reply.get("error") {
             bail!("{method}: {err}");
         }
@@ -268,6 +327,56 @@ impl Chain {
         from_block: u64,
         to_block: Option<u64>,
     ) -> Result<Vec<(Vec<String>, Vec<String>)>> {
+        Ok(self
+            .event_records(address, key0, from_block, to_block)?
+            .into_iter()
+            .map(|e| (e.keys, e.data))
+            .collect())
+    }
+
+    /// `events_through`, with each event's transaction and block.
+    pub fn event_records(
+        &self,
+        address: &str,
+        key0: &str,
+        from_block: u64,
+        to_block: Option<u64>,
+    ) -> Result<Vec<EventRecord>> {
+        let Some(cache) = &self.event_cache else {
+            return self.fetch_events(address, key0, from_block, to_block);
+        };
+        let key = (address.to_string(), key0.to_string(), from_block);
+        let (mut known, covered) = match cache.lock().expect("event cache").get(&key) {
+            Some(entry) => (entry.records.clone(), Some(entry.covered)),
+            None => (vec![], None),
+        };
+        match (to_block, covered) {
+            (Some(to), Some(covered)) if to <= covered => {
+                known.retain(|e| e.block.is_none_or(|b| b <= to));
+                Ok(known)
+            }
+            (to, covered) => {
+                let from = covered.map_or(from_block, |c| c + 1);
+                known.extend(self.fetch_events(address, key0, from, to)?);
+                // "Latest" names no block to remember the answer up to.
+                if let Some(to) = to {
+                    cache
+                        .lock()
+                        .expect("event cache")
+                        .insert(key, EventCache { records: known.clone(), covered: to });
+                }
+                Ok(known)
+            }
+        }
+    }
+
+    fn fetch_events(
+        &self,
+        address: &str,
+        key0: &str,
+        from_block: u64,
+        to_block: Option<u64>,
+    ) -> Result<Vec<EventRecord>> {
         let to_block = match to_block {
             Some(n) => json!({"block_number": n}),
             None => json!("latest"),
@@ -287,9 +396,12 @@ impl Chain {
             }
             let page = self.rpc("starknet_getEvents", json!([filter]))?;
             for ev in page["events"].as_array().unwrap_or(&vec![]) {
-                let keys = str_vec(&ev["keys"]);
-                let data = str_vec(&ev["data"]);
-                out.push((keys, data));
+                out.push(EventRecord {
+                    keys: str_vec(&ev["keys"]),
+                    data: str_vec(&ev["data"]),
+                    tx_hash: ev["transaction_hash"].as_str().map(String::from),
+                    block: ev["block_number"].as_u64(),
+                });
             }
             match page["continuation_token"].as_str() {
                 Some(t) => token = Some(t.to_string()),
@@ -297,12 +409,72 @@ impl Chain {
             }
         }
     }
+
+    /// A transaction's sender and calldata (`starknet_getTransactionByHash`).
+    pub fn transaction(&self, tx_hash: &str) -> Result<(Felt, Vec<Felt>)> {
+        if let Some(hit) = self.tx_cache.lock().ok().and_then(|c| c.get(tx_hash).cloned()) {
+            return Ok(hit);
+        }
+        let tx = self.rpc("starknet_getTransactionByHash", json!([tx_hash]))?;
+        let sender = tx["sender_address"].as_str().with_context(|| format!("tx {tx_hash} has no sender"))?;
+        let calldata = str_vec(&tx["calldata"])
+            .iter()
+            .map(|f| Felt::from_hex(f).context("calldata felt"))
+            .collect::<Result<_>>()?;
+        let read = (Felt::from_hex(sender).context("sender address")?, calldata);
+        if let Ok(mut cache) = self.tx_cache.lock() {
+            cache.insert(tx_hash.to_string(), read.clone());
+        }
+        Ok(read)
+    }
+}
+
+/// One event as `starknet_getEvents` returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRecord {
+    pub keys: Vec<String>,
+    pub data: Vec<String>,
+    /// The transaction that emitted it.
+    pub tx_hash: Option<String>,
+    pub block: Option<u64>,
+}
+
+/// How many times a read is asked before its transport failure is reported.
+const READ_ATTEMPTS: usize = 3;
+
+/// Methods that change state: never repeated blindly.
+fn is_submission(method: &str) -> bool {
+    method.starts_with("starknet_add")
+}
+
+/// `ZKMSG_SNCAST_ACCOUNTS_FILE`: an accounts file of zkmsg's own instead of
+/// sncast's default. Accounts are then created in it, read from it, and
+/// removed from it — a live test never touches the user's real accounts.
+pub const ACCOUNTS_FILE_ENV: &str = "ZKMSG_SNCAST_ACCOUNTS_FILE";
+
+fn accounts_file_override() -> Option<std::path::PathBuf> {
+    std::env::var(ACCOUNTS_FILE_ENV).ok().filter(|p| !p.is_empty()).map(std::path::PathBuf::from)
+}
+
+/// The accounts file every account is created in, read from and signed
+/// from: `ZKMSG_SNCAST_ACCOUNTS_FILE`, else sncast's default.
+pub fn accounts_file() -> Result<std::path::PathBuf> {
+    if let Some(path) = accounts_file_override() {
+        return Ok(path);
+    }
+    Ok(std::path::Path::new(&std::env::var("HOME")?).join(".starknet_accounts/starknet_open_zeppelin_accounts.json"))
+}
+
+/// `--accounts-file <path>` for an sncast subprocess, when overridden.
+fn accounts_file_args(cmd: &mut Command) {
+    if let Some(path) = accounts_file_override() {
+        cmd.arg("--accounts-file").arg(path);
+    }
 }
 
 /// An account's address from sncast's OZ accounts file (Sepolia).
 pub fn account_address(account: &str) -> Result<String> {
-    let path = std::path::Path::new(&std::env::var("HOME")?)
-        .join(".starknet_accounts/starknet_open_zeppelin_accounts.json");
+    let path = accounts_file()?;
     let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
     let address = raw["alpha-sepolia"][account]["address"]
         .as_str()
@@ -421,6 +593,41 @@ fn felt_from_be_bytes(bytes: &[u8]) -> Felt {
 
 #[cfg(test)]
 mod tests {
+
+    /// With the event cache, a query is asked once; a later one to a higher
+    /// block (or the latest) asks only for the blocks after it.
+    #[test]
+    fn the_event_cache_asks_only_for_new_blocks() {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, Value)>::new()));
+        let log = asked.clone();
+        // Events at blocks 10, 20, 30, 40; the head is 40.
+        let transport: Transport = std::sync::Arc::new(move |method, params| {
+            assert_eq!(method, "starknet_getEvents");
+            let from = params[0]["from_block"]["block_number"].as_u64().unwrap();
+            let to = params[0]["to_block"]["block_number"].as_u64().unwrap_or(40);
+            log.lock().unwrap().push((from, params[0]["to_block"].clone()));
+            let events: Vec<Value> = [10u64, 20, 30, 40]
+                .iter()
+                .filter(|b| (from..=to).contains(b))
+                .map(|b| json!({"keys": ["0x1"], "data": [format!("{b:#x}")], "transaction_hash": "0xaa", "block_number": b}))
+                .collect();
+            Ok(json!({"events": events}))
+        });
+        let chain = Chain::with_transport("http://x", "a", transport).with_event_cache();
+        let blocks = |to| -> Vec<u64> {
+            chain.event_records("0x5", "0x1", 5, to).unwrap().iter().map(|e| e.block.unwrap()).collect()
+        };
+        assert_eq!(blocks(Some(25)), [10, 20]);
+        assert_eq!(blocks(Some(15)), [10], "from the cache, cut at the block asked");
+        assert_eq!(blocks(Some(30)), [10, 20, 30]);
+        assert_eq!(blocks(None), [10, 20, 30, 40]);
+        assert_eq!(blocks(None), [10, 20, 30, 40], "the latest is asked every time");
+        let asked = asked.lock().unwrap();
+        let froms: Vec<u64> = asked.iter().map(|(f, _)| *f).collect();
+        assert_eq!(froms, [5, 26, 31, 31]);
+        assert_eq!(asked[3].1, json!("latest"));
+    }
+
     use super::*;
 
 
@@ -433,6 +640,15 @@ mod tests {
         assert!(g.starts_with("0000 0000"));
         assert!(g.ends_with("0361 c1db"));
         assert_eq!(felt_hex_grouped("361c1db"), felt_hex_grouped("0x361c1db"));
+    }
+
+    #[test]
+    fn only_reads_are_retried() {
+        assert!(is_submission("starknet_addInvokeTransaction"));
+        assert!(is_submission("starknet_addDeployAccountTransaction"));
+        for read in ["starknet_call", "starknet_getEvents", "starknet_getTransactionByHash", "starknet_getNonce"] {
+            assert!(!is_submission(read), "{read}");
+        }
     }
 
     #[test]

@@ -96,11 +96,16 @@ fn validate_then_execute_publishes() {
     assert!(f.pool.is_nullifier_spent(nullifier));
     assert!(f.pool.is_envelope_consumed(C1, content_hash(@content())));
     let events = spy.get_events().events;
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     let (from, event) = events.at(0);
     assert(*from == f.pool.contract_address, 'wrong emitter');
     assert_eq!(*event.keys.at(0), selector!("MessageSent"));
     assert_eq!(*event.keys.at(1), C1);
+    // Beside it, for the ticket guard: the root the send was proven on and
+    // the tree's size at that root (every ticket bought so far).
+    let (_, spent) = events.at(1);
+    assert_eq!(*spent.keys.at(0), selector!("TicketSpent"));
+    assert(spent.data == @array![p.ticket_root, N_TICKETS.into()], 'ticket spent event');
 }
 
 /// The client can pre-flight with the public view, same rules.
@@ -546,12 +551,15 @@ fn buying_tickets_pays_the_pool() {
     assert!(f.pool.is_known_ticket_root(f.pool.get_ticket_root()));
     let mut spy = spy_events();
     buy(f.pool, f.strk, N_TICKETS, 2);
-    // One TicketBought per leaf: [selector], data [leaf, index].
+    // One TicketBought per leaf: [selector], data [leaf, index, buyer].
     let events = spy.get_events().events;
     let (_, last) = events.at(events.len() - 1);
     assert_eq!(*last.keys.at(0), selector!("TicketBought"));
     assert(
-        last.data == @array![ticket_leaf(ticket_secret(N_TICKETS + 1)), (N_TICKETS + 1).into()],
+        last
+            .data == @array![
+                ticket_leaf(ticket_secret(N_TICKETS + 1)), (N_TICKETS + 1).into(), BUYER.into(),
+            ],
         'ticket event',
     );
 }

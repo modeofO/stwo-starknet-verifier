@@ -567,3 +567,63 @@ Pool after: 3 tickets in (9 STRK), 3 burnt, fees 4.4105 STRK, balance
 
 Total spent on v4, everything (both pools): **62.97 STRK** (`deployer`
 50.57 → 4.10; `zkmsg-carol` 2925.62 → 2909.12).
+
+## zkmsg v4 protocol, third pool ("v5"; Sepolia alpha, 2026-11-30) — CURRENT
+
+The padded pool `0x07ba1657…e9eb` is retired. Two reasons:
+
+- **Its fee cap died.** The fee policy is fixed at construction (max fee
+  3 STRK = the ticket price, 100M L2 gas ⇒ at most ~25 gfri after the
+  client's rounding, ~22.7 with the 1.1× inclusion margin). Sepolia's L2
+  gas price went from 14.9 gfri (2026-10-08) to 29.6 gfri (2026-11-30), so
+  from about mid-November no send could be published by anyone. Its
+  tickets (13 bought, 7 spent) and balance are stranded: no owner, no
+  withdraw.
+- **Its events made the ticket guard slow.** `TicketBought` named no buyer
+  and `MessageSent` no ticket root, so the client-side guard
+  (`tools/zkmsg/core/src/guard.rs`) read one transaction per purchase and
+  per send.
+
+The prover and the virtual sender are unchanged and reused. Contract
+changes (`contracts/zkmsg_pool_v4`, same package, same protocol):
+
+- `TicketBought { leaf, index, buyer }` — the buyer appended.
+- New `TicketSpent { ticket_root, tree_size }`, emitted by `send_message`
+  beside `MessageSent`. Both values were already public (calldata; the
+  purchase events).
+- `known_ticket_roots: Map<felt252, bool>` became
+  `ticket_root_sizes: Map<felt252, u32>` (0 = not a root) to supply the size.
+- Constructor: **ticket 12 STRK, fee policy (12e18, 1e9, 100M)** — about 4×
+  a send's cost at today's gas. Still fixed: an adjustable cap needs an
+  owner, and a contract cannot read the block's gas price.
+
+Toolchain: Sepolia (Starknet 0.14.4) now only accepts Sierra 1.10.0, so
+the package builds with **Scarb 2.22.0** (`starknet = "2.22.0"`), tests
+with snforge 0.65.0 and needs universal-sierra-compiler 2.11.0 (91 tests
+pass). `scripts/devnet_e2e.sh` was run on the changed contract with Scarb
+2.18 / devnet 0.9.0 before the toolchain bump (pool phase, 79.8M L2 gas);
+devnet 0.9.0 does not take Sierra 1.10. Declare and deploy needed explicit
+resource bounds: zan answers the fee estimate with "Internal error" and
+publicnode's node cannot compile Sierra 1.10.
+
+| What | Value |
+|---|---|
+| pool | `0x031592e6dc4907bfc0cc748885b413f09ceaaaffa926b624282acd25d4fcf6f7` |
+| pool class hash | `0x0788277b23e8c818160b3464f5dfe524635dfde9006dd8c84dcfe6c83b7f3745` |
+| pool deploy block | **18959071** (scan start) |
+| prover / virtual sender | unchanged |
+| constructor | ticket 12 STRK, epoch 5000, lag 1, quota 10, fee policy (12e18, 1e9, 100M) |
+
+| tx | hash | block | fee |
+|---|---|---|---|
+| declare (lab account `maria`, explicit bounds) | `0x045df22872e36edd9d76e31067bcbc29c84955a0932c71b351c10831908a8e39` | 18959063 | 27.3090 STRK |
+| deploy | `0x00d1428543f453dd5393c71e8e7ac0c126a549fde8c823bf1fb6fc045ea6c32c` | 18959071 | 0.2037 STRK |
+
+Members so far are lab identities only (`~/.zkmsg-lab`): `maria` (leaf 0,
+the pool's deployer and the test sender, 2 tickets) and two decoys funded
+by a transfer from her — `anna42` (leaf 1) and `andre66` (leaf 2), one
+never-to-be-spent ticket each, profiles wiped. Funding decoys from the
+sender links them on chain; it was done to finish the test, not as a model.
+carol, mode and the phone are NOT on this pool yet (`zkmsg migrate-store`,
+then register and buy tickets; the iOS app needs the new address, deploy
+block, ticket price and the 3-felt `TicketBought`).

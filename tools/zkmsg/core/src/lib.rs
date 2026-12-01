@@ -6,6 +6,8 @@ pub mod applock;
 pub mod chain;
 pub mod config;
 pub mod crypto;
+pub mod decoy;
+pub mod guard;
 pub mod inbox;
 pub mod invoke_v3;
 pub mod keychain;

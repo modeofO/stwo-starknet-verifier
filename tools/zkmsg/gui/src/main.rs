@@ -46,14 +46,17 @@ fn start_tor(launch_path: &std::path::Path) -> app::TorState {
         return app::TorState::Off;
     }
     match zkmsg_tor::Tor::start(&root.join(net::TOR_DIR)) {
-        Ok(tor) => match net::use_tor(|role| tor.proxy_url(role.name())) {
+        Ok(tor) => match {
+            let rotate = tor.rotator();
+            net::use_tor(|role| tor.proxy_url(role.name()), move |role| rotate(role.name()))
+        } {
             Ok(()) => app::TorState::On(tor),
             Err(e) => app::TorState::Failed(format!("{e:#}")),
         },
         Err(e) => {
             // Fail closed: route to a proxy that does not exist rather than
             // fall back to direct connections.
-            let _ = net::use_tor(|_| "http://unavailable:x@127.0.0.1:9".to_string());
+            let _ = net::use_tor(|_| "http://unavailable:x@127.0.0.1:9".to_string(), |_| {});
             app::TorState::Failed(format!("{e:#}"))
         }
     }
