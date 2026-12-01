@@ -31,7 +31,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use starknet_types_core::felt::Felt;
 
-use crate::chain::{Chain, felt_hex, felt_to_u64, snkeccak};
+use crate::chain::{Chain, EventRecord, felt_hex, felt_to_u64, snkeccak};
 use crate::config::{Home, same_address, store_deploy_block};
 use crate::crypto::{member_secret_felt, ticket_leaf, ticket_nullifier, ticket_secret_gen};
 use crate::tree::MerkleTree;
@@ -169,16 +169,26 @@ impl Wallet {
         Ok(settled)
     }
 
-    /// An Unspent ticket whose leaf the tree holds at its index.
-    pub fn pick(&self, tree: &TicketTree) -> Result<usize> {
+    /// Every Unspent ticket whose leaf the tree holds at its index, in
+    /// wallet order (oldest purchase first).
+    pub fn usable(&self, tree: &TicketTree) -> Result<Vec<usize>> {
+        let mut out = vec![];
         for (i, t) in self.tickets.iter().enumerate() {
             if t.state != TicketState::Unspent {
                 continue;
             }
             let Some(index) = t.index else { continue };
             if tree.leaf(index) == Some(t.leaf()?) {
-                return Ok(i);
+                out.push(i);
             }
+        }
+        Ok(out)
+    }
+
+    /// An Unspent ticket whose leaf the tree holds at its index.
+    pub fn pick(&self, tree: &TicketTree) -> Result<usize> {
+        if let Some(i) = self.usable(tree)?.first() {
+            return Ok(*i);
         }
         let c = self.counts();
         if c.unspent > 0 {
@@ -250,38 +260,76 @@ impl std::fmt::Display for TicketNotInTreeYet {
 
 impl std::error::Error for TicketNotInTreeYet {}
 
+/// Where a ticket's purchase sits on chain: public, the same for everyone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Purchase {
+    /// The `buy_tickets` transaction that emitted the leaf.
+    pub tx_hash: String,
+    pub block: u64,
+    /// The buying account, when the pool's event names it (the pool
+    /// deployed 2026-11-30 does; the one before it did not).
+    pub buyer: Option<Felt>,
+}
+
 /// The pool's ticket tree, rebuilt from its `TicketBought` events.
 pub struct TicketTree {
     leaves: Vec<Felt>,
     tree: MerkleTree,
+    /// `roots[i]`: the root once leaves `0..=i` were in. Every one of them is
+    /// a root the pool knows, so a send's public `ticket_root` says how many
+    /// tickets existed when it was proven.
+    roots: Vec<Felt>,
+    /// Per leaf, when the events carried it (`fetch` always does).
+    purchases: Vec<Option<Purchase>>,
 }
 
 impl TicketTree {
     /// `(keys, data)` pairs as `Chain::events_through` returns them; any
     /// order. Indices must be 0, 1, 2, … with no gap or duplicate.
     pub fn from_events(events: &[(Vec<String>, Vec<String>)]) -> Result<Self> {
-        let mut bought: Vec<(u32, Felt)> = events
+        let records: Vec<EventRecord> = events
             .iter()
-            .map(|(keys, data)| {
-                ensure!(keys.len() == 1, "TicketBought has {} keys, expected 1", keys.len());
-                ensure!(data.len() == 2, "TicketBought has {} data felts, expected 2", data.len());
-                let leaf = Felt::from_hex(&data[0]).context("ticket leaf")?;
-                let index = u32::try_from(felt_to_u64(&Felt::from_hex(&data[1]).context("ticket index")?)?)?;
-                Ok((index, leaf))
+            .map(|(keys, data)| EventRecord { keys: keys.clone(), data: data.clone(), tx_hash: None, block: None })
+            .collect();
+        Self::from_records(&records)
+    }
+
+    /// `from_events`, keeping each purchase's transaction and block.
+    pub fn from_records(events: &[EventRecord]) -> Result<Self> {
+        // data: [leaf, index], then the buyer on pools that publish it.
+        let mut bought: Vec<(u32, Felt, Option<Purchase>)> = events
+            .iter()
+            .map(|e| {
+                ensure!(e.keys.len() == 1, "TicketBought has {} keys, expected 1", e.keys.len());
+                ensure!(
+                    e.data.len() == 2 || e.data.len() == 3,
+                    "TicketBought has {} data felts, expected 2 or 3",
+                    e.data.len()
+                );
+                let buyer = e.data.get(2).map(|b| Felt::from_hex(b).context("ticket buyer")).transpose()?;
+                let leaf = Felt::from_hex(&e.data[0]).context("ticket leaf")?;
+                let index = u32::try_from(felt_to_u64(&Felt::from_hex(&e.data[1]).context("ticket index")?)?)?;
+                let purchase = match (&e.tx_hash, e.block) {
+                    (Some(tx_hash), Some(block)) => Some(Purchase { tx_hash: tx_hash.clone(), block, buyer }),
+                    _ => None,
+                };
+                Ok((index, leaf, purchase))
             })
             .collect::<Result<_>>()?;
-        bought.sort_by_key(|(index, _)| *index);
+        bought.sort_by_key(|(index, ..)| *index);
         let mut tree = MerkleTree::new();
-        let mut leaves = vec![];
-        for (i, (index, leaf)) in bought.into_iter().enumerate() {
+        let (mut leaves, mut roots, mut purchases) = (vec![], vec![], vec![]);
+        for (i, (index, leaf, purchase)) in bought.into_iter().enumerate() {
             ensure!(
                 index as usize == i,
                 "ticket events are not contiguous: index {index} where {i} was expected"
             );
             tree.insert(leaf);
             leaves.push(leaf);
+            roots.push(tree.root());
+            purchases.push(purchase);
         }
-        Ok(Self { leaves, tree })
+        Ok(Self { leaves, tree, roots, purchases })
     }
 
     /// Every ticket bought from `store` up to and including `to_block`
@@ -289,9 +337,19 @@ impl TicketTree {
     pub fn fetch(chain: &Chain, store: &str, to_block: Option<u64>) -> Result<Self> {
         let key0 = felt_hex(&snkeccak("TicketBought"));
         let events = chain
-            .events_through(store, &key0, store_deploy_block(store), to_block)
+            .event_records(store, &key0, store_deploy_block(store), to_block)
             .context("reading the pool's ticket purchases")?;
-        Self::from_events(&events)
+        Self::from_records(&events)
+    }
+
+    /// The purchase behind ticket `index`, if the events carried it.
+    pub fn purchase(&self, index: u32) -> Option<&Purchase> {
+        self.purchases.get(index as usize).and_then(Option::as_ref)
+    }
+
+    /// How many tickets the tree held when `root` was its root.
+    pub fn size_at_root(&self, root: &Felt) -> Option<usize> {
+        self.roots.iter().position(|r| r == root).map(|i| i + 1)
     }
 
     pub fn len(&self) -> usize {

@@ -61,7 +61,14 @@ pub fn send(chain: &Chain, account: &str, calls: &[Call], kind: TxKind) -> Resul
 pub fn submit(chain: &Chain, account: &str, calls: &[Call], kind: TxKind) -> Result<String> {
     let signer = Signer::from_sncast_account(account)?;
     let chain_id = Felt::from_hex(chain.rpc("starknet_chainId", json!([]))?.as_str().context("chain id")?)?;
-    let nonce = chain.rpc("starknet_getNonce", json!(["latest", felt_hex(&signer.address)]))?;
+    // The pre-confirmed nonce, not the latest block's: a receipt shows up
+    // before its block closes, so the transaction straight after a deploy
+    // or a register would otherwise read a stale nonce ("Contract not
+    // found", "NonceTooOld"). Nodes without the tag get `latest`.
+    let address = felt_hex(&signer.address);
+    let nonce = chain
+        .rpc("starknet_getNonce", json!(["pre_confirmed", address]))
+        .or_else(|_| chain.rpc("starknet_getNonce", json!(["latest", address])))?;
     let nonce = Felt::from_hex(nonce.as_str().context("nonce")?)?;
     let bounds = txpolicy::bounds(kind, chain.gas_prices()?);
     let (hash, tx) = signed_invoke(&signer, calls, nonce, bounds, chain_id)?;

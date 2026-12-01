@@ -358,7 +358,7 @@ pub fn burner_name() -> String {
 }
 
 /// Static fallback when the live gas-price read fails.
-pub const FALLBACK_FUNDING_STRK: u64 = 10;
+pub const FALLBACK_FUNDING_STRK: u64 = 20;
 
 /// create + deploy + register fees, generously (measured: deploy ~0.1,
 /// v2 register 0.18 STRK).
@@ -469,19 +469,19 @@ mod tests {
 
     #[test]
     fn recommended_funding_tracks_l2_price() {
-        // 20 Gfri: setup 40M * 30e9 = 1.2e18; + 3 STRK ticket + 1 STRK flat
-        // = 5.2e18; *1.1 = 5.72e18 -> ceil 6 STRK.
-        assert_eq!(recommended_funding_strk((0, 20_000_000_000, 0)), 6);
-        // carol's 2026-07 spike, 43.9 Gfri: 40M * 65.85e9 = 2.634e18 + 4e18
-        // = 6.634e18; *1.1 = 7.2974e18 -> ceil 8 STRK.
-        assert_eq!(recommended_funding_strk((0, 43_900_000_000, 0)), 8);
+        // 20 Gfri: setup 40M * 30e9 = 1.2e18; + 12 STRK ticket + 1 STRK flat
+        // = 14.2e18; *1.1 = 15.62e18 -> ceil 16 STRK.
+        assert_eq!(recommended_funding_strk((0, 20_000_000_000, 0)), 16);
+        // carol's 2026-07 spike, 43.9 Gfri: 40M * 65.85e9 = 2.634e18 + 13e18
+        // = 15.634e18; *1.1 = 17.1974e18 -> ceil 18 STRK.
+        assert_eq!(recommended_funding_strk((0, 43_900_000_000, 0)), 18);
         // Monotonic in l2 price.
         assert!(
             recommended_funding_strk((0, 50_000_000_000, 0))
                 > recommended_funding_strk((0, 20_000_000_000, 0))
         );
         // Zero prices still demand a ticket and the flat fee floor.
-        assert_eq!(recommended_funding_strk((0, 0, 0)), 5);
+        assert_eq!(recommended_funding_strk((0, 0, 0)), 15);
     }
 
     #[test]

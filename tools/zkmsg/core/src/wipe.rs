@@ -488,6 +488,13 @@ pub fn sncast_accounts_path() -> Result<PathBuf> {
     if cfg!(test) {
         return Ok(std::env::temp_dir().join("zkmsg-test-no-such-sncast-accounts.json"));
     }
+    // An accounts file of zkmsg's own (`chain::ACCOUNTS_FILE_ENV`): the
+    // accounts were created there, so that is where they are removed.
+    if let Ok(path) = std::env::var(crate::chain::ACCOUNTS_FILE_ENV) {
+        if !path.is_empty() {
+            return Ok(PathBuf::from(path));
+        }
+    }
     // A namespaced run (ZKMSG_KEYCHAIN_NAMESPACE, used for live tests) must
     // not either: its profiles may name real accounts (2026-10-11 a test
     // profile naming "zkmsg-carol" removed the real entry; restored from a

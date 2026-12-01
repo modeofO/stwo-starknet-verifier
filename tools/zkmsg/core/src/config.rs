@@ -33,12 +33,20 @@ pub const SEPOLIA_POOL_V4_UNPADDED: &str =
 /// at `ticket_price`, pays for it. Content must be one of the padded sizes
 /// 1372 / 2140 / 5212 bytes. Registration (leaf, events, ABI) is v3's.
 pub const SEPOLIA_POOL_V4: &str =
+    "0x031592e6dc4907bfc0cc748885b413f09ceaaaffa926b624282acd25d4fcf6f7";
+pub const SEPOLIA_POOL_V4_DEPLOY_BLOCK: u64 = 18_959_071;
+/// The pool's `ticket_price()`: 12 STRK per single-send ticket. Its fee
+/// policy caps a publish's worst case at the same 12 STRK, about 4x a
+/// send's cost when it was deployed (2026-11-30, L2 gas 29.6 gfri); what a
+/// send does not use stays in the pool.
+pub const SEPOLIA_V4_TICKET_PRICE_FRI: u128 = 12_000_000_000_000_000_000;
+/// The pool before this one (2026-10-08 to 2026-11-30; "v4" in older
+/// notes, this one being "v5"). Same protocol; retired because its 3 STRK
+/// fee cap fell below the price of a send once Sepolia's L2 gas passed
+/// ~23 gfri, and because its events made the ticket guard read one
+/// transaction per purchase and per send. Kept to name it in messages.
+pub const SEPOLIA_POOL_V4_RETIRED_2026_11: &str =
     "0x07ba165780beacf1e4dd8fae2cbeb3873afdd0e3b806fb60fb1563fc2860e9eb";
-pub const SEPOLIA_POOL_V4_DEPLOY_BLOCK: u64 = 16_258_239;
-/// The pool's `ticket_price()`: 3 STRK per single-send ticket. Its fee
-/// policy caps a publish's worst case at the same 3 STRK (~2x a send's
-/// measured cost); what a send does not use stays in the pool.
-pub const SEPOLIA_V4_TICKET_PRICE_FRI: u128 = 3_000_000_000_000_000_000;
 /// ZkmsgSendProverV4 — the pool's pinned virtual-OS prover contract.
 pub const SEPOLIA_V4_SEND_PROVER: &str =
     "0x0496b7e39ea515c48e8f37dd588ed1ff16c86b3ff7619c6a30ae7b473f902973";
@@ -94,6 +102,10 @@ pub struct Config {
     /// Local-only; nothing on-chain marks a burner.
     #[serde(default)]
     pub burner: bool,
+    /// This profile is a decoy (`decoy`): it holds tickets it never spends.
+    /// Local-only, and only while a decoy is kept; nothing on-chain marks one.
+    #[serde(default)]
+    pub decoy: bool,
     /// SNIP-36 route: the `snip36-prove` binary (tools/snip36-phone-ffi,
     /// built from the sequencer workspace). Absent in configs older than the
     /// route; `virtual_prover_bin()` names the default then.
@@ -125,6 +137,7 @@ impl Config {
             account: "funded-deployer".into(),
             store: SEPOLIA_STORE_DEFAULT.into(),
             burner: false,
+            decoy: false,
             virtual_prover_bin: Some(default_virtual_prover_bin(repo_root)),
             prover_rpc_url: None,
             publish_via_rpc: None,

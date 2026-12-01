@@ -14,8 +14,15 @@
 //!
 //! Once proxies are set they cannot be unset in this process: a request
 //! that silently fell back to a direct connection would undo the point.
+//!
+//! Every client has timeouts (a stalled Tor stream otherwise hangs a send
+//! for good — first live Tor run, 2026-11-26: 16 minutes on one read). With
+//! Tor on, connections are not kept for reuse: a kept-alive stream that
+//! the exit or the server dropped fails the next request on it. A failed
+//! read is retried on a fresh circuit (`new_circuit`, `chain::Chain::rpc`).
 
 use std::sync::OnceLock;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -47,26 +54,59 @@ struct Routing {
     /// Proxy URL per role (`Role::index`), when Tor is on.
     proxies: Option<[String; 4]>,
     agents: [ureq::Agent; 4],
+    /// Drops a role's circuits so its next connection builds new ones.
+    rotate: Option<Box<dyn Fn(Role) + Send + Sync>>,
 }
 
 static ROUTING: OnceLock<Routing> = OnceLock::new();
 
+/// Connecting through Tor includes building a circuit.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longer than any answer zkmsg waits for (a proof-carrying submission is
+/// verified before it is answered), shorter than forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(200);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn builder() -> ureq::AgentBuilder {
+    ureq::AgentBuilder::new()
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(READ_TIMEOUT)
+        .timeout_write(WRITE_TIMEOUT)
+}
+
 fn direct() -> Routing {
-    Routing { proxies: None, agents: std::array::from_fn(|_| ureq::AgentBuilder::new().build()) }
+    Routing { proxies: None, agents: std::array::from_fn(|_| builder().build()), rotate: None }
 }
 
 /// Routes every later request through Tor: `proxy_url(role)` is the proxy
-/// for each role. Set once, before any request; refused afterwards.
-pub fn use_tor(proxy_url: impl Fn(Role) -> String) -> anyhow::Result<()> {
+/// for each role, and `rotate(role)` makes that role's next connection use
+/// new circuits. Set once, before any request; refused afterwards.
+pub fn use_tor(
+    proxy_url: impl Fn(Role) -> String,
+    rotate: impl Fn(Role) + Send + Sync + 'static,
+) -> anyhow::Result<()> {
     let proxies: [String; 4] = std::array::from_fn(|i| proxy_url(Role::ALL[i]));
     let mut agents = Vec::with_capacity(4);
     for url in &proxies {
-        agents.push(ureq::AgentBuilder::new().proxy(ureq::Proxy::new(url)?).build());
+        // No connection reuse: every request is its own stream.
+        agents.push(builder().max_idle_connections(0).proxy(ureq::Proxy::new(url)?).build());
     }
-    let routing = Routing { proxies: Some(proxies), agents: agents.try_into().map_err(|_| anyhow::anyhow!("agents"))? };
+    let routing = Routing {
+        proxies: Some(proxies),
+        agents: agents.try_into().map_err(|_| anyhow::anyhow!("agents"))?,
+        rotate: Some(Box::new(rotate)),
+    };
     ROUTING
         .set(routing)
         .map_err(|_| anyhow::anyhow!("network routing was already fixed before Tor started"))
+}
+
+/// With Tor on: `role`'s next connection goes over new circuits (another
+/// exit). For a request that failed in transit. Nothing without Tor.
+pub fn new_circuit(role: Role) {
+    if let Some(rotate) = &routing().rotate {
+        rotate(role);
+    }
 }
 
 fn routing() -> &'static Routing {

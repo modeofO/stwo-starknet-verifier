@@ -201,8 +201,7 @@ impl Signer {
 }
 
 fn sncast_accounts_path() -> Result<PathBuf> {
-    Ok(PathBuf::from(std::env::var("HOME")?)
-        .join(".starknet_accounts/starknet_open_zeppelin_accounts.json"))
+    crate::chain::accounts_file()
 }
 
 /// Cairo short string: up to 31 ASCII bytes as a big-endian integer.

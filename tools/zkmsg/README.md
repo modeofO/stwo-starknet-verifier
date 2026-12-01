@@ -26,7 +26,7 @@ transactions plus staging and the publish — shipped 2026-07-05 and was removed
   `tools/snip36-phone-ffi/README.md`, "Desktop").
 - `sncast` 0.61 with a funded Sepolia account in
   `~/.starknet_accounts/starknet_open_zeppelin_accounts.json`. It pays
-  registration (~0.2–0.3 STRK) and ticket purchases (3 STRK per send,
+  registration (~0.2–0.3 STRK) and ticket purchases (12 STRK per send,
   plus ~0.2–0.4 STRK of fees per purchase), never a send itself.
 
 ## Quickstart
@@ -37,7 +37,7 @@ alias zkmsg=$PWD/target/release/zkmsg
 
 zkmsg init --account <your-sncast-account>   # scan key + ML-KEM seed + member secret + config
 zkmsg register <your-handle>                 # one cheap tx (~0.2 STRK)
-zkmsg buy-tickets 2                          # 2 x 3 STRK in one tx, secrets saved to tickets.json first
+zkmsg buy-tickets 2                          # 2 x 12 STRK in one tx, secrets saved to tickets.json first
 zkmsg tickets                                # unspent / reserved / pending / spent
 zkmsg status                                 # balance, tickets, addresses, count
 
@@ -68,14 +68,15 @@ every member's account out of the send:
   no transfer, no other call.
 - **Tickets pay.** `zkmsg buy-tickets <n>` picks n fresh secrets t,
   writes them to `tickets.json` (0600, bearer value) and only then calls
-  `buy_tickets(leaves)` at 3 STRK per leaf poseidon(TICKET_V4, t). A send
+  `buy_tickets(leaves)` at 12 STRK per leaf poseidon(TICKET_V4, t). A send
   proves knowledge of some ticket's t under the ticket root and reveals
   only poseidon(TICKET_NULL_V4, store, t); `__validate__` burns it and
   caps the transaction's worst-case fee at the ticket price, so the pool
   can never pay out more than tickets brought in. What a send doesn't
-  use (~1.55 of the 3 STRK) stays in the pool — a refund would need a
+  use (~9.6 of the 12 STRK at 2026-11-30 gas) stays in the pool — a refund would need a
   destination, which would re-link the send. The purchase shows that your
-  account bought tickets; nothing ties a send to the tickets it spent.
+  account bought tickets; no proof ties a send to the ticket it spent, but
+  COUNTING can (see "The ticket guard and decoys" below).
 - **The proof runs from a shared account.** The virtual `prove_send`
   invoke comes from `ZkmsgVirtualSenderV4` (zero fee only, nonce 0
   forever), so the prover's state requests name no member's account.
@@ -103,6 +104,53 @@ every member's account out of the send:
   publishes once the head is 90 + (0..=20 random) blocks past it, so the
   base block reveals neither when Send was pressed nor how fast the device
   proved: a send takes ~2.5–3 min ("publishing in ~2 min").
+
+### The ticket guard and decoys (2026-11-26)
+
+The 2026-10-08 red team showed that tickets give the sender back. Every
+purchase names its buyer's account, every send publishes the `ticket_root`
+it was proven on (so: how many tickets existed then), and each send burns
+exactly one ticket. Assign sends to tickets under those rules and, when all
+the tickets a send could have used were bought by one account, that account
+paid for it. 5 of the first 11 v4 sends resolved to one member that way.
+
+`core/src/guard.rs` runs the same count before proving, on the tree the send
+will be proven on, and **refuses the send** (no quota slot or ticket taken)
+unless:
+
+- at least **3 distinct accounts** could have paid for it (`MIN_PAYERS`), and
+- the ticket it spends is at least **one epoch old** (5,000 blocks, ≈2.4 h;
+  `MIN_TICKET_AGE_BLOCKS`) at the base block. The oldest ticket goes first.
+
+`zkmsg tickets` shows where a profile stands; `zkmsg send --allow-traceable`
+overrides the guard and records what it found in the Prepare step's note.
+The count is two event queries, the same for every sender: the pool's
+`TicketBought` events name each buyer and its `TicketSpent` events give
+each send's ticket-tree size (since the 2026-11-30 pool; on the pool before
+it the client read one transaction per purchase and per send).
+
+With 2–3 real members the guard would never clear, hence **decoys**
+(`core/src/decoy.rs`): `zkmsg decoy new [--tickets n]` creates a fresh
+account, waits for a deposit to it, then deploys it, registers a first-name
+handle with real keys, buys its tickets under the shared policy, and wipes
+the whole profile from the machine. A ticket nobody can spend stays a
+possible payer of every later send, so each decoy adds one account to every
+sender's set for as long as the pool lives. Its owner pays for it (deploy,
+registration, 12 STRK per ticket); the pool pays nothing.
+
+What decoys do not fix, honestly:
+
+- **Funding links.** A decoy funded from your own account is tied to you by
+  that transfer, and anyone following the money counts the two as one. The
+  default therefore only waits for an outside deposit (the faucet on
+  Sepolia); `--fund-from <account>` exists for tests and says so.
+- **One operator.** Decoys made by one person in one sitting share timing,
+  the faucet's funding accounts and, on desktop, sncast's account-deploy
+  fee estimates. The guard counts accounts; it cannot tell how independent
+  they look. Spread them out.
+- **The count is the guard's whole view.** It does not model timing, the
+  funding graph, or a provider that sees your IP buy a ticket and later
+  publish.
 
 `zkmsg migrate-store [<profile>] [--account <name>]` moves a profile to
 the pool with a FRESH scan key, ML-KEM seed and member secret (the old
@@ -337,7 +385,16 @@ instead: RPC 0.10.3 takes `proof` and `proof_facts` on
 `starknet_addInvokeTransaction`, and zan accepts them. A profile can force
 either route with `"publish_via_rpc": true|false` and pick the endpoint with
 `"publish_rpc_url"` in its config.json. Measured over Tor: about 1.3–3 s
-per RPC call. Not yet proven with a real send through the RPC route.
+per RPC call. Proven live on 2026-11-30 (pool `0x031592e6…f6f7`): a send whose reads,
+proving and publish all went through Tor, the publish by JSON-RPC, in under
+3 minutes (`0x1864dd7b…4dfe`, block 18959271, 80.1M L2 gas, 2.38 STRK of
+the 12 STRK ticket), and its inbox read through Tor too. On 2026-11-28 the
+same send could not be finished on the previous pool: its reads outlived
+the prover node's ~120-block storage-proof window (zan pages a long event
+range ~32 requests per query), fixed by reading events once before the base
+block is pinned (`Chain::with_event_cache`), and its publish was refused
+because L2 gas had outgrown that pool's 3 STRK fee cap, fixed by this pool.
+`ZKMSG_TRACE_RPC=1` prints one line per request (method, role, seconds).
 
 ## What's public, what's private (v4, honest)
 
@@ -357,9 +414,11 @@ per RPC call. Not yet proven with a real send through the RPC route.
   many tickets, and when; each send's quota and ticket nullifiers (which
   link to nothing), its epoch and base block, timing and ciphertext
   length. Before v4 the paying account was YOURS; since v4 every send's
-  sender is the pool. With few members and few ticket buyers, timing
-  (a purchase shortly before a send, a send right after a registration)
-  still narrows things down.
+  sender is the pool. With few ticket buyers, counting tickets against
+  each send's ticket root can name the purchase that paid for it; the
+  ticket guard refuses such a send, and decoys keep the set of possible
+  payers at 3 or more. Timing (a send right after a registration) still
+  narrows things down.
 - **Burners** are pre-v4: their point was an unlinked paying account,
   which the pool now gives every profile.
 - **Burner caveats, honestly**: the anonymity set is the registered-user

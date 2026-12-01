@@ -67,6 +67,7 @@ use crate::pipeline::PipelineEvent;
 use crate::registry::Registry;
 use crate::sequencer::{Gateway, GatewayError, ProofAttachment};
 use crate::state::{SendState, StepKind, V4Binding};
+use crate::guard::{Ledger, Policy, Refusal, blocks_until_aged};
 use crate::tickets::{QuotaLog, TicketNotInTreeYet, TicketState, TicketTree, Wallet};
 use crate::txpolicy::{self, TIP};
 use crate::tree::fold_path;
@@ -439,12 +440,19 @@ struct Prepared {
     /// The ByteArray `send_message` publishes: `kem_ct ‖ blob`.
     content: Vec<u8>,
     prove_calldata: Vec<Felt>,
+    /// What the ticket guard found, for the step's note.
+    guard_note: String,
 }
 
 /// A send's id: the commitment's first 10 hex digits.
 fn send_id(commitment: &Felt) -> String {
     format!("{:.10}", felt_hex(commitment).trim_start_matches("0x"))
 }
+
+/// The oldest base block (in blocks behind the head) a proof is started on.
+/// The prover's node (zan) serves storage proofs ~120–160 blocks back
+/// (measured 2026-11-28); proving itself needs a margin under that.
+const MAX_BASE_AGE: u64 = 90;
 
 pub struct VirtualSender<'a> {
     pub home: &'a Home,
@@ -454,6 +462,11 @@ pub struct VirtualSender<'a> {
     pub chain: Chain,
     pub gateway: Gateway,
     pub prover_bin: PathBuf,
+    /// The ticket anonymity guard's thresholds (`guard`).
+    pub policy: Policy,
+    /// Send even when the guard would refuse; what it found is reported in
+    /// the Prepare step's note instead.
+    pub allow_traceable: bool,
 }
 
 impl<'a> VirtualSender<'a> {
@@ -464,12 +477,16 @@ impl<'a> VirtualSender<'a> {
         Ok(Self {
             home,
             route,
-            chain: Chain::new(config.prover_rpc_url(), &config.account).with_role(crate::net::Role::Prove),
+            chain: Chain::new(config.prover_rpc_url(), &config.account)
+                .with_role(crate::net::Role::Prove)
+                .with_event_cache(),
             gateway: match config.publish_rpc() {
                 Some(url) => Gateway::sepolia_via_rpc(url),
                 None => Gateway::sepolia(),
             },
             prover_bin: config.virtual_prover_bin(),
+            policy: Policy::default(),
+            allow_traceable: false,
         })
     }
 
@@ -489,12 +506,17 @@ impl<'a> VirtualSender<'a> {
 
         // 1. Prepare, all at one block. Takes a quota slot and reserves a ticket.
         sink(PipelineEvent::StepStarted { index: 0, total, kind: StepKind::Prepare });
-        // A ticket bought moments ago enters the tree after the base block:
-        // wait for the base to catch up (≈1 min) rather than fail.
+        // Only when the guard is overridden: a ticket bought moments ago
+        // enters the tree after the base block, so wait for the base to
+        // catch up (≈1 min). Under the guard such a ticket is too young.
         let mut tries = 0;
         let p = loop {
             match self.prepare(keys, handle, text) {
-                Err(e) if tries < TICKET_WAIT_TRIES && e.downcast_ref::<TicketNotInTreeYet>().is_some() => {
+                Err(e)
+                    if self.allow_traceable
+                        && tries < TICKET_WAIT_TRIES
+                        && e.downcast_ref::<TicketNotInTreeYet>().is_some() =>
+                {
                     tries += 1;
                     std::thread::sleep(SCHEDULE_POLL);
                 }
@@ -511,8 +533,8 @@ impl<'a> VirtualSender<'a> {
         );
         state.binding = Some(p.public.binding());
         state.publish_after_block = Some(txpolicy::publish_after(block, txpolicy::jitter()));
-        state.mark_done(0, None, Some(format!("block {block}, epoch {}", p.public.epoch)));
-        sink(PipelineEvent::StepCompleted { kind: StepKind::Prepare, tx_hash: None, note: None });
+        state.mark_done(0, None, Some(format!("block {block}, epoch {}; {}", p.public.epoch, p.guard_note)));
+        sink(PipelineEvent::StepCompleted { kind: StepKind::Prepare, tx_hash: None, note: Some(p.guard_note.clone()) });
 
         // 2. Prove. The witness rides in the virtual transaction's calldata,
         //    handed to the prover on stdin and dropped after. A failure here
@@ -569,6 +591,10 @@ impl<'a> VirtualSender<'a> {
         let member_secret = keys.member_secret_felt()?;
         let own_m_commit = member_commit(&member_secret);
 
+        // The slow reads, before the base block is pinned: the prover's
+        // node only serves storage proofs for a base ~120 blocks back, and
+        // over Tor these reads alone can take minutes.
+        self.warm_up();
         let (block, registry, root, tickets) = self.pinned_state()?;
         let recipient = registry.get(handle)?;
         let sender = registry.get(sender_handle)?;
@@ -590,19 +616,30 @@ impl<'a> VirtualSender<'a> {
         if wallet.settle(&tickets)? > 0 {
             wallet.save(self.home)?;
         }
-        let ti = match wallet.pick(&tickets) {
-            Ok(ti) => ti,
-            // Nothing usable at the base block, but a purchase is pending: it
-            // may be newer than the base and only in the latest tree. Settle
-            // it there so `pick` reports "not yet" (which `send` waits on)
-            // instead of "no ticket". Same all-purchases event query.
-            Err(_) if wallet.counts().pending > 0 => {
-                if wallet.settle(&TicketTree::fetch(&self.chain, &store, None)?)? > 0 {
-                    wallet.save(self.home)?;
-                }
-                wallet.pick(&tickets)?
+        // Nothing usable at the base block, but a purchase is pending: it
+        // may be newer than the base and only in the latest tree. Settle it
+        // there so it is reported as "not yet" rather than "no ticket". Same
+        // all-purchases event query.
+        if wallet.usable(&tickets)?.is_empty() && wallet.counts().pending > 0 {
+            if wallet.settle(&TicketTree::fetch(&self.chain, &store, None)?)? > 0 {
+                wallet.save(self.home)?;
             }
-            Err(e) => return Err(e),
+        }
+        let ti = if self.allow_traceable {
+            wallet.pick(&tickets)?
+        } else {
+            self.aged_ticket(&wallet, &tickets, block)?
+        };
+        // Who could have paid for this send, on the public record. Refused
+        // here, before a quota slot or the ticket is taken.
+        let guard_note = match Ledger::fetch(&self.chain, &store, &tickets).map(|l| l.exposure()) {
+            Ok(exposure) => match exposure.check(&self.policy) {
+                Ok(()) => format!("{} accounts could have paid", exposure.payers),
+                Err(refusal) if self.allow_traceable => format!("TRACEABLE, sent anyway: {refusal}"),
+                Err(refusal) => return Err(refusal.into()),
+            },
+            Err(e) if self.allow_traceable => format!("ticket guard not run ({e:#}), sent anyway"),
+            Err(e) => return Err(e.context("counting who could have paid for this send")),
         };
         let ticket_secret = wallet.tickets[ti].secret_felt()?;
         let ticket_index = wallet.tickets[ti].index.context("picked ticket has no index")?;
@@ -615,6 +652,14 @@ impl<'a> VirtualSender<'a> {
         let (epoch_blocks, _, quota) = self.rate_limit(block)?;
         let epoch = block / epoch_blocks;
         let nonce = self.virtual_nonce(block)?;
+        // Before a slot or the ticket is taken: is the base still one the
+        // prover can get storage proofs for?
+        let behind = self.block_number()?.saturating_sub(block);
+        ensure!(
+            behind <= MAX_BASE_AGE,
+            "preparing took too long: block {block} is already {behind} blocks back, more than the prover's \
+             node keeps proofs for — nothing was spent, send again",
+        );
         let slot = QuotaLog::take_slot(self.home, &store, epoch, quota)?;
 
         let sealed = send_v4(&recipient.scan_pub, &recipient.kem_pubkey, text.as_bytes())?;
@@ -647,7 +692,55 @@ impl<'a> VirtualSender<'a> {
         let id = send_id(&sealed.commitment);
         wallet.tickets[ti].state = TicketState::Reserved { send_id: id.clone() };
         wallet.save(self.home)?;
-        Ok(Prepared { id, block, nonce, public, content: sealed.content, prove_calldata })
+        Ok(Prepared { id, block, nonce, public, content: sealed.content, prove_calldata, guard_note })
+    }
+
+    /// Reads, up to the head, what `prepare` reads again at the base block:
+    /// every registration, every purchase (and the transaction behind it)
+    /// and every send. The chain remembers them (`Chain::with_event_cache`,
+    /// its transaction cache), so the reads after the pin are a handful of
+    /// short requests. The same all-events queries; a failure here is left
+    /// for those reads to report.
+    fn warm_up(&self) {
+        // Only worth it when the reads are remembered.
+        if !self.chain.caches_events() {
+            return;
+        }
+        let store = self.store_hex();
+        let Ok(head) = self.block_number() else { return };
+        let _ = Registry::fetch(&self.chain, &store, Some(head));
+        let from = crate::config::store_deploy_block(&store);
+        let _ = self.chain.event_records(&store, &felt_hex(&snkeccak("TicketSpent")), from, Some(head));
+        if let Ok(tickets) = TicketTree::fetch(&self.chain, &store, Some(head)) {
+            let _ = Ledger::fetch(&self.chain, &store, &tickets);
+        }
+    }
+
+    /// The oldest usable ticket that is `policy.min_age_blocks` old at the
+    /// base block. With unspent tickets but none old enough: `TicketTooYoung`.
+    fn aged_ticket(&self, wallet: &Wallet, tickets: &TicketTree, block: u64) -> Result<usize> {
+        let need = self.policy.min_age_blocks;
+        let mut soonest: Option<u64> = None;
+        for i in wallet.usable(tickets)? {
+            let index = wallet.tickets[i].index.context("usable ticket has no index")?;
+            let bought = tickets
+                .purchase(index)
+                .with_context(|| format!("ticket {index}: the purchase event names no block"))?
+                .block;
+            match blocks_until_aged(bought, block, need) {
+                0 => return Ok(i),
+                left => soonest = Some(soonest.map_or(left, |s| s.min(left))),
+            }
+        }
+        // Unspent, but bought after the base block.
+        if soonest.is_none() && wallet.counts().unspent > 0 {
+            soonest = Some(need.max(1));
+        }
+        match soonest {
+            Some(blocks_left) => Err(Refusal::TicketTooYoung { blocks_left, need }.into()),
+            // No unspent ticket at all: the wallet's own message.
+            None => wallet.pick(tickets),
+        }
     }
 
     /// Pins block N, rebuilds both trees from every registration and every
@@ -1208,7 +1301,15 @@ mod tests {
         ticket_root: Felt,
         /// The latest ticket tree, when it differs from the base block's.
         latest_tickets: Option<Vec<(Vec<String>, Vec<String>)>>,
+        /// The account that bought each ticket (by index), and the block.
+        buyers: Vec<(u64, u64)>,
+        /// The `ticket_root` of each send the pool has published.
+        sends: Vec<Felt>,
     }
+
+    /// alice's account in the fake store (her registration's owner).
+    const ALICE_ACCOUNT: u64 = 0x5011;
+    const STRANGER_ACCOUNT: u64 = 0x5099;
 
     /// A sender whose RPC is a fake v4 pool at block `BLOCK`. Every request
     /// is recorded.
@@ -1218,10 +1319,23 @@ mod tests {
         let record = log.clone();
         let route = VirtualRoute::for_store(crate::config::SEPOLIA_POOL_V4).unwrap();
         let vsender = felt_hex(&route.virtual_sender);
+        let pool = route.store;
         let transport: crate::chain::Transport = std::sync::Arc::new(move |method: &str, params: &Value| {
             record.lock().unwrap().push((method.to_string(), params.clone()));
             let as_events = |evs: &Vec<(Vec<String>, Vec<String>)>| {
                 let events: Vec<Value> = evs.iter().map(|(k, d)| json!({"keys": k, "data": d})).collect();
+                json!({"events": events})
+            };
+            // Purchases carry their transaction (one per buyer) and block.
+            let as_purchases = |evs: &Vec<(Vec<String>, Vec<String>)>| {
+                let events: Vec<Value> = evs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, d))| {
+                        let (buyer, block) = fake.buyers.get(i).copied().unwrap_or((STRANGER_ACCOUNT, BASE));
+                        json!({"keys": k, "data": d, "transaction_hash": format!("0xb0{buyer:x}"), "block_number": block})
+                    })
+                    .collect();
                 json!({"events": events})
             };
             Ok(match method {
@@ -1232,16 +1346,24 @@ mod tests {
                     // ticket tree; every other read stops at the base block.
                     let latest_tickets = key == felt_hex(&snkeccak("TicketBought"))
                         && params[0]["to_block"] == json!("latest");
-                    if !latest_tickets {
+                    let sends = key == felt_hex(&snkeccak("MessageSent"));
+                    if sends {
+                        assert_eq!(params[0]["to_block"], json!("latest"), "every published send counts");
+                    } else if !latest_tickets {
                         assert_eq!(params[0]["to_block"], json!({"block_number": BASE}), "events must stop at N");
                     }
                     if key == felt_hex(&snkeccak("UserRegistered")) {
                         as_events(&fake.members)
                     } else if key == felt_hex(&snkeccak("TicketBought")) {
                         match (&fake.latest_tickets, latest_tickets) {
-                            (Some(latest), true) => as_events(latest),
-                            _ => as_events(&fake.tickets),
+                            (Some(latest), true) => as_purchases(latest),
+                            _ => as_purchases(&fake.tickets),
                         }
+                    } else if sends {
+                        let events: Vec<Value> = (0..fake.sends.len())
+                            .map(|j| json!({"keys": [key], "data": [], "transaction_hash": format!("0x5e0{j:x}"), "block_number": BASE}))
+                            .collect();
+                        json!({"events": events})
                     } else {
                         anyhow::bail!("unexpected event filter {key}")
                     }
@@ -1264,6 +1386,20 @@ mod tests {
                     assert_eq!(params[1], json!(vsender), "only the virtual sender's nonce is read");
                     json!("0x0")
                 }
+                "starknet_getTransactionByHash" => {
+                    let hash = params[0].as_str().unwrap();
+                    if let Some(buyer) = hash.strip_prefix("0xb0") {
+                        json!({"sender_address": format!("0x{buyer}"), "calldata": []})
+                    } else if let Some(j) = hash.strip_prefix("0x5e0") {
+                        let root = fake.sends[usize::from_str_radix(j, 16).unwrap()];
+                        let mut calldata = vec![Felt::ONE, pool, snkeccak("send_message"), Felt::from(9u64)];
+                        calldata.extend([Felt::ZERO; 4]);
+                        calldata.push(root);
+                        json!({"sender_address": felt_hex(&pool), "calldata": calldata.iter().map(felt_hex).collect::<Vec<_>>()})
+                    } else {
+                        anyhow::bail!("unexpected transaction {hash}")
+                    }
+                }
                 other => anyhow::bail!("unexpected rpc {other}"),
             })
         });
@@ -1273,6 +1409,9 @@ mod tests {
             chain: Chain::with_transport("fake://rpc", "unused", transport),
             gateway: Gateway::sepolia(),
             prover_bin: PathBuf::from("/nonexistent"),
+            // The fake world has two buyers (a stranger and alice).
+            policy: Policy { min_payers: 2, min_age_blocks: 100 },
+            allow_traceable: false,
         };
         (sender, log)
     }
@@ -1309,7 +1448,15 @@ mod tests {
         World {
             alice,
             home,
-            fake: Fake { members, tickets, roots: vec![root], ticket_root, latest_tickets: None },
+            fake: Fake {
+                members,
+                tickets,
+                roots: vec![root],
+                ticket_root,
+                latest_tickets: None,
+                buyers: vec![(STRANGER_ACCOUNT, BASE - 500), (ALICE_ACCOUNT, BASE - 100), (ALICE_ACCOUNT, BASE - 100)],
+                sends: vec![],
+            },
             ticket_leaves: leaves[..2].to_vec(),
         }
     }
@@ -1351,8 +1498,14 @@ mod tests {
                 "starknet_call",
                 "starknet_getEvents",
                 "starknet_call",
+                // The ticket guard: both purchase transactions, then every send.
+                "starknet_getTransactionByHash",
+                "starknet_getTransactionByHash",
+                "starknet_getEvents",
                 "starknet_call",
                 "starknet_getNonce",
+                // Is the base still fresh enough to prove on?
+                "starknet_blockNumber",
             ]
         );
         let mut secrets: Vec<String> = ["alice", "bob", "carol"]
@@ -1365,7 +1518,7 @@ mod tests {
         secrets.push(felt_hex(&ticket_secret));
         secrets.push(felt_hex(&p.public.ticket_nullifier));
         secrets.extend(w.ticket_leaves.iter().map(felt_hex));
-        secrets.push(felt_hex(&Felt::from(0x5011u64))); // alice's account (event owner)
+        secrets.push(felt_hex(&Felt::from(ALICE_ACCOUNT))); // alice's account (event owner, ticket buyer)
         for (method, params) in log.iter() {
             let text = params.to_string();
             for s in &secrets {
@@ -1414,7 +1567,15 @@ mod tests {
             latest_tickets: Some(latest),
             ..w.fake
         };
-        let (sender, _) = fake_sender(&w.home, fake);
+        let (mut sender, _) = fake_sender(&w.home, fake);
+        // Under the guard a ticket that young is refused outright.
+        let err = sender.prepare(&w.alice, "bob", "hi").err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<Refusal>(),
+            Some(&Refusal::TicketTooYoung { blocks_left: 100, need: 100 }),
+            "{err:#}"
+        );
+        sender.allow_traceable = true;
         let err = sender.prepare(&w.alice, "bob", "hi").err().unwrap();
         assert_eq!(err.downcast_ref::<TicketNotInTreeYet>(), Some(&TicketNotInTreeYet { unspent: 1 }), "{err:#}");
         let wallet = Wallet::load(&w.home, crate::config::SEPOLIA_POOL_V4).unwrap();
@@ -1433,7 +1594,7 @@ mod tests {
         let (sender, log) = fake_sender(&w.home, fake);
         sender.prepare(&w.alice, "bob", "hi").unwrap();
         let n = log.lock().unwrap().iter().filter(|(m, _)| m == "starknet_getEvents").count();
-        assert_eq!(n, 4, "both trees fetched twice");
+        assert_eq!(n, 5, "both trees fetched twice, then the sends once");
         fs::remove_dir_all(&w.home.dir).unwrap();
 
         // A ticket tree that never matches: a clear error, nothing reserved.
@@ -1458,6 +1619,57 @@ mod tests {
         other.member_secret = Some(crate::config::member_secret_hex(&[0x01; 32]));
         let err = sender.prepare(&other, "bob", "hi").err().unwrap();
         assert!(format!("{err:#}").contains("registered to different keys"), "{err:#}");
+        fs::remove_dir_all(&w.home.dir).unwrap();
+    }
+
+    /// The guard refuses, before any slot or ticket is taken, a send only
+    /// one account could have paid for; `allow_traceable` sends and says so.
+    #[test]
+    fn prepare_refuses_a_send_only_one_account_could_have_paid_for() {
+        let w = world("guard");
+        // The stranger's ticket was spent by the one send so far (proven when
+        // it was the whole tree): only alice's two remain possible.
+        let stranger_only = TicketTree::from_events(&w.fake.tickets[..1]).unwrap().root();
+        let fake = Fake { sends: vec![stranger_only], ..w.fake };
+        let (mut sender, _) = fake_sender(&w.home, fake);
+        let err = sender.prepare(&w.alice, "bob", "hi").err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<Refusal>(),
+            Some(&Refusal::Traceable { payers: 1, need: 2, tickets: 2 }),
+            "{err:#}"
+        );
+        let wallet = Wallet::load(&w.home, crate::config::SEPOLIA_POOL_V4).unwrap();
+        assert_eq!(wallet.counts().reserved, 0, "no ticket reserved");
+        assert!(QuotaLog::load(&w.home).unwrap().is_none(), "no slot taken");
+
+        sender.allow_traceable = true;
+        let p = sender.prepare(&w.alice, "bob", "hi").unwrap();
+        assert!(p.guard_note.starts_with("TRACEABLE"), "{}", p.guard_note);
+        fs::remove_dir_all(&w.home.dir).unwrap();
+    }
+
+    /// A ticket is spent only once it is old enough at the base block; the
+    /// refusal says how long is left.
+    #[test]
+    fn prepare_refuses_a_ticket_bought_too_recently() {
+        let w = world("age");
+        let mut buyers = w.fake.buyers.clone();
+        buyers[1].1 = BASE - 40;
+        buyers[2].1 = BASE - 10;
+        let fake = Fake { buyers, ..w.fake };
+        let (mut sender, _) = fake_sender(&w.home, fake);
+        let err = sender.prepare(&w.alice, "bob", "hi").err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<Refusal>(),
+            Some(&Refusal::TicketTooYoung { blocks_left: 60, need: 100 }),
+            "{err:#}"
+        );
+        assert!(QuotaLog::load(&w.home).unwrap().is_none(), "no slot taken");
+        // Old enough for a shorter rule: the older ticket goes first.
+        sender.policy.min_age_blocks = 40;
+        let p = sender.prepare(&w.alice, "bob", "hi").unwrap();
+        assert_eq!(p.prove_calldata[35], Felt::ONE, "ticket index");
+        assert_eq!(p.guard_note, "2 accounts could have paid");
         fs::remove_dir_all(&w.home.dir).unwrap();
     }
 

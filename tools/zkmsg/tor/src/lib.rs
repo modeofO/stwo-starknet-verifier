@@ -38,6 +38,13 @@ use tor_rtcompat::PreferredRuntime;
 pub const ROLES: [&str; 4] = ["read", "account", "prove", "publish"];
 
 const MAX_HEAD: usize = 8 * 1024;
+/// Building circuits and opening the stream, before the client is told.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+/// A relayed connection with no byte in either direction for this long is
+/// closed: a stalled stream then fails its request instead of hanging it,
+/// for all three HTTP stacks, the subprocesses' included. Longer than the
+/// slowest answer (a proof-carrying submission is verified first).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(240);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -173,6 +180,17 @@ impl Tor {
     pub fn port(&self) -> u16 {
         self.port
     }
+
+    /// A handle that outlives `self`'s borrow: `rotate(role)` drops the
+    /// role's circuit family, so its next connection builds new circuits
+    /// (and, in practice, leaves through another exit). Streams already open
+    /// keep theirs.
+    pub fn rotator(&self) -> impl Fn(&str) + Send + Sync + 'static {
+        let shared = self.shared.clone();
+        move |role: &str| {
+            shared.isolation.lock().unwrap().remove(role);
+        }
+    }
 }
 
 /// One proxy connection: authenticate, CONNECT host:443 through Tor on the
@@ -194,16 +212,64 @@ async fn serve(mut local: TcpStream, client: Arc<TorClient<PreferredRuntime>>, s
     };
     let mut prefs = StreamPrefs::new();
     prefs.set_isolation(token);
-    let mut remote = match client.connect_with_prefs((request.host.as_str(), request.port), &prefs).await {
-        Ok(s) => s,
-        Err(e) => {
-            let reply = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
-            local.write_all(reply.as_bytes()).await?;
-            bail!("Tor connect to {}:{}: {e}", request.host, request.port);
+    let connecting = client.connect_with_prefs((request.host.as_str(), request.port), &prefs);
+    let failure = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+        Ok(Ok(remote)) => {
+            local.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+            return relay(local, remote).await;
         }
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => format!("no stream after {} s", CONNECT_TIMEOUT.as_secs()),
     };
-    local.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    tokio::io::copy_bidirectional(&mut local, &mut remote).await?;
+    // These circuits did not get there: the role's next connection starts
+    // from new ones.
+    shared.isolation.lock().unwrap().remove(&request.role);
+    let reply = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n";
+    local.write_all(reply.as_bytes()).await?;
+    bail!("Tor connect to {}:{}: {failure}", request.host, request.port);
+}
+
+/// Copies bytes both ways until either side closes, or neither has sent
+/// anything for `IDLE_TIMEOUT`.
+async fn relay<R>(local: TcpStream, remote: R) -> Result<()>
+where
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    relay_with_idle(local, remote, IDLE_TIMEOUT).await
+}
+
+async fn relay_with_idle<L, R>(local: L, remote: R, idle: Duration) -> Result<()>
+where
+    L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut local_read, mut local_write) = tokio::io::split(local);
+    let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+    let mut up = vec![0u8; 16 * 1024];
+    let mut down = vec![0u8; 16 * 1024];
+    loop {
+        tokio::select! {
+            n = local_read.read(&mut up) => {
+                let n = n?;
+                if n == 0 {
+                    break;
+                }
+                remote_write.write_all(&up[..n]).await?;
+                remote_write.flush().await?;
+            }
+            n = remote_read.read(&mut down) => {
+                let n = n?;
+                if n == 0 {
+                    break;
+                }
+                local_write.write_all(&down[..n]).await?;
+                local_write.flush().await?;
+            }
+            _ = tokio::time::sleep(idle) => bail!("no traffic for {} s", idle.as_secs()),
+        }
+    }
+    let _ = remote_write.shutdown().await;
+    let _ = local_write.shutdown().await;
     Ok(())
 }
 
@@ -292,6 +358,37 @@ mod tests {
         }
         h.push_str("\r\n");
         h.into_bytes()
+    }
+
+    /// Bytes pass both ways; a connection gone quiet is closed, not kept.
+    #[tokio::test]
+    async fn relay_copies_and_closes_idle_connections() {
+        let (client, proxy_side) = tokio::io::duplex(1024);
+        let (server_side, mut server) = tokio::io::duplex(1024);
+        let relay = tokio::spawn(relay_with_idle(proxy_side, server_side, Duration::from_millis(200)));
+        let (mut client_read, mut client_write) = tokio::io::split(client);
+        client_write.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        server.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        server.write_all(b"pong").await.unwrap();
+        client_read.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        // Nobody says anything more: the relay gives up on its own.
+        let err = relay.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("no traffic"), "{err}");
+    }
+
+    #[test]
+    fn rotating_a_role_forgets_only_its_circuits() {
+        let shared = Arc::new(Shared { status: Mutex::new(Status::Ready), isolation: Mutex::new(HashMap::new()) });
+        for role in ["read", "prove"] {
+            shared.isolation.lock().unwrap().insert(role.to_string(), IsolationToken::new());
+        }
+        let tor = Tor { port: 1, secret: "s".into(), shared: shared.clone() };
+        tor.rotator()("read");
+        let map = shared.isolation.lock().unwrap();
+        assert!(!map.contains_key("read") && map.contains_key("prove"));
     }
 
     #[test]

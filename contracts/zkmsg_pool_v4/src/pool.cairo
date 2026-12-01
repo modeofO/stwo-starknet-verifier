@@ -282,7 +282,9 @@ pub mod ZkmsgPoolV4 {
         roots: Map<u8, felt252>,
         // Tickets: the tree is append-only and a ticket stays a ticket, so
         // every root it ever had stays acceptable (no eviction race).
-        known_ticket_roots: Map<felt252, bool>,
+        // The value is the tree's size at that root (0: not a root), which
+        // `TicketSpent` publishes for the client-side ticket guard.
+        ticket_root_sizes: Map<felt252, u32>,
         spent_tickets: Map<felt252, bool>,
         // Messages.
         message_nonce: u64,
@@ -296,6 +298,7 @@ pub mod ZkmsgPoolV4 {
         UserRegistered: UserRegistered,
         TicketBought: TicketBought,
         MessageSent: MessageSent,
+        TicketSpent: TicketSpent,
     }
 
     #[derive(Drop, starknet::Event)]
@@ -310,10 +313,25 @@ pub mod ZkmsgPoolV4 {
     }
 
     /// One per ticket, so clients rebuild the ticket tree from events alone.
+    /// `buyer` is the purchase transaction's caller: already public (the
+    /// transaction names it), repeated here so a client counting who could
+    /// have paid for a send (the ticket guard) needs no read per purchase.
     #[derive(Drop, starknet::Event)]
     struct TicketBought {
         leaf: felt252,
         index: u32,
+        buyer: ContractAddress,
+    }
+
+    /// One per send, beside its `MessageSent`: the ticket root the send was
+    /// proven on and how many tickets the tree held at that root. Both are
+    /// already public (the root is in the transaction's calldata, the size
+    /// follows from the purchase events); published so the ticket guard
+    /// needs no read per send. It names no ticket.
+    #[derive(Drop, starknet::Event)]
+    struct TicketSpent {
+        ticket_root: felt252,
+        tree_size: u32,
     }
 
     #[derive(Drop, starknet::Event)]
@@ -447,7 +465,7 @@ pub mod ZkmsgPoolV4 {
         );
         assert(!self.spent_nullifiers.read(*send.nullifier), 'nullifier spent');
         assert(is_known_root_internal(self, *send.merkle_root), 'unknown merkle root');
-        assert(self.known_ticket_roots.read(*send.ticket_root), 'unknown ticket root');
+        assert(self.ticket_root_sizes.read(*send.ticket_root) != 0, 'unknown ticket root');
 
         let info = get_execution_info_v3_syscall().unwrap_syscall();
         let facts = parse_send_facts(info.tx_info.proof_facts);
@@ -564,11 +582,12 @@ pub mod ZkmsgPoolV4 {
             let paid = IERC20Dispatcher { contract_address: self.strk.read() }
                 .transfer_from(get_caller_address(), this, price * n.into());
             assert(paid, 'payment failed');
+            let buyer = get_caller_address();
             for leaf in leaves {
                 assert(leaf != 0, 'zero ticket');
                 let (index, root) = insert_leaf(ref self, TICKETS, leaf);
-                self.known_ticket_roots.write(root, true);
-                self.emit(TicketBought { leaf, index });
+                self.ticket_root_sizes.write(root, index + 1);
+                self.emit(TicketBought { leaf, index, buyer });
             }
         }
 
@@ -602,6 +621,12 @@ pub mod ZkmsgPoolV4 {
             let nonce = self.message_nonce.read();
             self.message_nonce.write(nonce + 1);
             self.emit(MessageSent { commitment, ephemeral_pubkey, nonce, content: send.content });
+            self
+                .emit(
+                    TicketSpent {
+                        ticket_root, tree_size: self.ticket_root_sizes.read(ticket_root),
+                    },
+                );
         }
 
         fn check_send(
@@ -662,7 +687,7 @@ pub mod ZkmsgPoolV4 {
         }
 
         fn is_known_ticket_root(self: @ContractState, root: felt252) -> bool {
-            self.known_ticket_roots.read(root)
+            self.ticket_root_sizes.read(root) != 0
         }
 
         fn is_ticket_spent(self: @ContractState, ticket_nullifier: felt252) -> bool {
