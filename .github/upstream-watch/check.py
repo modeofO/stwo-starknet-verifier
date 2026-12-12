@@ -10,6 +10,11 @@ The pinned versions live in tools/snip36-phone-ffi/README.md (sequencer
 e6b6fd2 = PRIVACY-0.14.3-RC.2, and the stwo / stwo-cairo / proving-utils
 revisions its Cargo.lock resolves). A new tag is a prompt to look, not to
 upgrade: the phone build carries patches against those exact revisions.
+
+Two repos are watched for the Starknet L1 work and are not build inputs:
+starkware-libs/starknet-l1 (the base-layer node; no tags yet, so its first
+tag is reported) and starkware-libs/proving (the circuit library its
+authorization proofs are built on).
 """
 
 import json
@@ -44,7 +49,7 @@ def main() -> int:
         print("no new upstream tags")
         return 0
 
-    lines = ["New tags on the StarkWare repos zkmsg's prover is built from:", ""]
+    lines = ["New tags on the StarkWare repos zkmsg watches (prover inputs, and Starknet L1):", ""]
     for repo, fresh in new.items():
         lines.append(f"**{repo}**")
         lines += [f"- [`{t}`](https://github.com/{repo}/releases/tag/{t})" for t in fresh]

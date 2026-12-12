@@ -1,5 +1,6 @@
 # Weekly watch for new tags on the StarkWare repos the zkmsg prover is built
-# from (sequencer, stwo, stwo-cairo, proving-utils). New tags open or update
+# from (sequencer, stwo, stwo-cairo, proving-utils), plus starknet-l1 and
+# proving for the Starknet L1 work. New tags open or update
 # one issue labelled `upstream-release`, which GitHub notifies like any other
 # issue. See .github/upstream-watch/check.py.
 name: upstream-watch

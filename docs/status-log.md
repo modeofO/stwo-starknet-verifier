@@ -330,3 +330,16 @@ see the [README](../README.md).
   verification. On zkmsg itself: per-member rate-limit nullifiers (which
   v3's member secret enables; v3 spec), and metadata work (timing,
   anonymity set, RPC exposure).
+- **Starknet L1 probe (2026-12-11): a Cairo verifier accepts a Starknet L1
+  authorization proof.** — [`tools/starknet-l1-probe`](../tools/starknet-l1-probe/README.md).
+  StarkWare published the node software for its post-quantum base layer on
+  2026-12-08; its nodes fold block signatures into recursive Stwo circuit
+  proofs. StarkWare's own Cairo circuit verifier checks the committed test
+  proof (4 queries, insecure by design) after three changes: the M31
+  channel, the format's constants, and the test format's lower floors.
+  **495,605 steps** with the QM31 opcode, **1,013,187** without. The
+  standard format (153 queries) is not measured; the estimate is 7M to 8M
+  steps and about nine transactions of calldata, roughly twice lane 1's
+  compute. Not built: converting a proof taken from the network into the
+  Cairo layout, and any contract. Pinned to starknet-l1 `3de81e7` and
+  proving `3a396f5`, both of which will change.

@@ -1,4 +1,8 @@
 {
+ "starkware-libs/proving": [
+  "SHARP8.0-RC1.0",
+  "SHARP8.0-RC1.1"
+ ],
  "starkware-libs/proving-utils": [
   "sharp-7.2",
   "sharp-7.4",
@@ -499,6 +503,7 @@
   "v0.16.0-rc.1",
   "v0.5.0-dev.0"
  ],
+ "starkware-libs/starknet-l1": [],
  "starkware-libs/stwo": [
   "sharp7.2-rc.0",
   "v1.0.0",
