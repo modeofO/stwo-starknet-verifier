@@ -1,0 +1,82 @@
+diff --git a/prover/Cargo.toml b/prover/Cargo.toml
+index cde3c3a..4f3553e 100644
+--- a/prover/Cargo.toml
++++ b/prover/Cargo.toml
+@@ -36,6 +36,7 @@ blake2 = "0.10.6"
+ 
+ # The public proving repo, pinned to one revision. Every crate below must use the same `rev`.
+ circuit-common = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf", features = ["prover"] }
++circuit-cairo-serialize = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+ circuit-multiverifier = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+ circuit-prover = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+ circuit-serialize = { git = "https://github.com/starkware-libs/proving", rev = "3a396f51036e91f17d694a5523bc064782dd9ddf" }
+diff --git a/prover/crates/circuit_proofs/Cargo.toml b/prover/crates/circuit_proofs/Cargo.toml
+index a274af5..6492fa3 100644
+--- a/prover/crates/circuit_proofs/Cargo.toml
++++ b/prover/crates/circuit_proofs/Cargo.toml
+@@ -10,6 +10,7 @@ license.workspace = true
+ [dependencies]
+ blake2.workspace = true
+ circuit-common.workspace = true
++circuit-cairo-serialize.workspace = true
+ circuit-multiverifier.workspace = true
+ circuit-prover.workspace = true
+ circuit-serialize.workspace = true
+diff --git a/prover/crates/circuit_proofs/src/stwo_backend.rs b/prover/crates/circuit_proofs/src/stwo_backend.rs
+index b5b16e2..455b518 100644
+--- a/prover/crates/circuit_proofs/src/stwo_backend.rs
++++ b/prover/crates/circuit_proofs/src/stwo_backend.rs
+@@ -150,6 +150,53 @@ pub(crate) fn prove_padded(
+         context.values(),
+         pcs_config,
+     )?;
++    // PROBE (stwo-starknet-verifier): with SPQ_DUMP_CAIRO_DIR set, also write this proof in the
++    // Cairo circuit verifier's input layout. Proving is deterministic, so a second run of the
++    // prover gives the same proof; the first is consumed below.
++    if let Some(dir) = std::env::var_os("SPQ_DUMP_CAIRO_DIR") {
++        let again = prove_circuit_with_precompute::<Blake2sM31MerkleChannel>(
++            base_column_pool,
++            twiddles,
++            &circuit.preprocessed,
++            MaybeOwned::Borrowed(&circuit.preprocessed_tree),
++            context.values(),
++            pcs_config,
++        )?;
++        let component_log_sizes = circuit_component_log_sizes(
++            &all_circuit_components::<QM31>(),
++            &circuit.preprocessed.preprocessed_trace.log_sizes(),
++        );
++        let felts = circuit_cairo_serialize::proof::prepare_circuit_proof_for_cairo_verifier(
++            again,
++            &component_log_sizes,
++        );
++        let (wire, _) = prepare_circuit_proof_for_circuit_verifier(
++            prove_circuit_with_precompute::<Blake2sM31MerkleChannel>(
++                base_column_pool,
++                twiddles,
++                &circuit.preprocessed,
++                MaybeOwned::Borrowed(&circuit.preprocessed_tree),
++                context.values(),
++                pcs_config,
++            )?,
++        );
++        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        let dir = std::path::PathBuf::from(dir);
++        let hex: Vec<String> = felts.iter().map(|felt| format!("\"{felt:#x}\"")).collect();
++        std::fs::write(dir.join(format!("{index}.felts.json")), format!("[{}]", hex.join(",")))
++            .expect("the dump directory exists");
++        std::fs::write(dir.join(format!("{index}.wire")), serialize_proof(&wire))
++            .expect("the dump directory exists");
++        std::fs::write(
++            dir.join(format!("{index}.meta")),
++            format!(
++                "preprocessed_root={:?}\ncircuit_hash={:?}\ncomponent_log_sizes={:?}\n",
++                circuit.preprocessed_root, circuit.circuit_hash, component_log_sizes
++            ),
++        )
++        .expect("the dump directory exists");
++    }
+     let (proof, public_data) = prepare_circuit_proof_for_circuit_verifier(circuit_proof);
+     Ok(ProvenNode {
+         proof,

@@ -1,0 +1,61 @@
+--- a/crates/verifier_core/src/channel/blake2s.cairo
++++ b/crates/verifier_core/src/channel/blake2s.cairo
+@@ -188,8 +188,8 @@
+         let msg = BoxImpl::new(
+             [POW_PREFIX, 0, 0, 0, d0, d1, d2, d3, d4, d5, d6, d7, n_bits, 0, 0, 0],
+         );
+-        let [q0, q1, q2, q3, q4, q5, q6, q7] = blake2s_finalize(
+-            BoxImpl::new(BLAKE2S_256_INITIAL_STATE), 52, msg,
++        let [q0, q1, q2, q3, q4, q5, q6, q7] = reduce_hash_to_m31(
++            blake2s_finalize(BoxImpl::new(BLAKE2S_256_INITIAL_STATE), 52, msg),
+         )
+             .unbox();
+ 
+@@ -200,7 +200,9 @@
+             [q0, q1, q2, q3, q4, q5, q6, q7, nonce_lo, nonce_hi, 0, 0, 0, 0, 0, 0],
+         );
+         let digest = Blake2sHash {
+-            hash: blake2s_finalize(BoxImpl::new(BLAKE2S_256_INITIAL_STATE), 40, msg),
++            hash: reduce_hash_to_m31(
++                blake2s_finalize(BoxImpl::new(BLAKE2S_256_INITIAL_STATE), 40, msg),
++            ),
+         };
+         check_leading_zeros(digest, n_bits)
+     }
+@@ -220,9 +222,25 @@
+     let nonzero_divisor: NonZero<u64> = pow2_u64(n_bits).try_into().unwrap();
+     let (_, r) = DivRem::div_rem(v, nonzero_divisor);
+     r == 0
++}
++
++/// PROBE (Starknet L1): the proofs are made with stwo's `Blake2sM31Channel`, which reduces every
++/// word of every channel hash output modulo the M31 prime. Mirrors `reduce_to_m31` in
++/// stwo/src/core/vcs/blake2_hash.rs.
++fn reduce_hash_to_m31(hash: Box<[u32; 8]>) -> Box<[u32; 8]> {
++    let [w0, w1, w2, w3, w4, w5, w6, w7] = hash.unbox();
++    BoxImpl::new(
++        [
++            M31Trait::reduce_u32(w0).into(), M31Trait::reduce_u32(w1).into(),
++            M31Trait::reduce_u32(w2).into(), M31Trait::reduce_u32(w3).into(),
++            M31Trait::reduce_u32(w4).into(), M31Trait::reduce_u32(w5).into(),
++            M31Trait::reduce_u32(w6).into(), M31Trait::reduce_u32(w7).into(),
++        ],
++    )
+ }
+ 
+ fn update_digest(ref channel: Blake2sChannel, new_digest: Blake2sHash) {
++    let new_digest = Blake2sHash { hash: reduce_hash_to_m31(new_digest.hash) };
+     channel.digest = new_digest;
+     channel.n_draws = 0;
+ }
+@@ -254,5 +272,9 @@
+ 
+     // Append a zero byte for domain separation between generating randomness and mixing a
+     // single u32.
+-    Blake2sHash { hash: blake2s_finalize(BoxImpl::new(BLAKE2S_256_INITIAL_STATE), 37, msg) }
++    Blake2sHash {
++        hash: reduce_hash_to_m31(
++            blake2s_finalize(BoxImpl::new(BLAKE2S_256_INITIAL_STATE), 37, msg),
++        ),
++    }
+ }
